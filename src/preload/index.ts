@@ -9,6 +9,7 @@ import type {
   NewDownload,
   PendingAction,
   PlaylistProgress,
+  ProfileFetchProgress,
   Queue,
   RendererApi,
   TaskPatch,
@@ -51,6 +52,10 @@ const api: RendererApi = {
   cancelPlaylist: (groupId: string) => ipcRenderer.invoke('youtube:cancelPlaylist', groupId),
   onPlaylistProgress: (cb) => subscribe<PlaylistProgress>('playlist:progress', cb),
   resolveMediaPage: (url: string, headers?: RequestHeaders) => ipcRenderer.invoke('media:resolvePage', url, headers),
+  startProfileStream: (url: string, limit: number | null) =>
+    ipcRenderer.invoke('profile:start', url, limit),
+  stopProfileStream: (sessionId: string) => ipcRenderer.invoke('profile:stop', sessionId),
+  onProfileProgress: (cb) => subscribe<ProfileFetchProgress>('profile:progress', cb),
   listClipboardItems: () => ipcRenderer.invoke('clipboard:list'),
   retryClipboardItem: (id: string) => ipcRenderer.invoke('clipboard:retry', id),
   removeClipboardItem: (id: string) => ipcRenderer.invoke('clipboard:remove', id),

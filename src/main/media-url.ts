@@ -1,4 +1,5 @@
-import { xPostUrl } from '../shared/x-post.ts'
+import { instagramLink } from '../shared/instagram-link.ts'
+import { xPostUrl, xProfileUrl } from '../shared/x-post.ts'
 
 /** Media pages that Draco deliberately sends through yt-dlp instead of probing as files. */
 export function isSupportedMediaPageUrl(value: unknown): boolean {
@@ -6,7 +7,7 @@ export function isSupportedMediaPageUrl(value: unknown): boolean {
   try {
     const url = new URL(value)
     if (url.protocol !== 'https:') return false
-    if (xPostUrl(value)) return true
+    if (instagramLink(value) || xPostUrl(value) || xProfileUrl(value)) return true
 
     if (/(^|\.)soundcloud\.com$/i.test(url.hostname)) {
       const parts = url.pathname.split('/').filter(Boolean)

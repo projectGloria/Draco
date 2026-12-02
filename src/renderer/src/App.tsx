@@ -2,7 +2,7 @@ import { playCompletionSound } from './lib/completion-sound'
 import { useEffect, useMemo, useCallback, useState } from 'react'
 import { filterTasks, sortTasks, useApp } from './store/app'
 import { reportError, toast } from './store/toasts'
-import AddUrlDialog from './components/AddUrlDialog'
+import AddUrlDialog, { type AddUrlMode } from './components/AddUrlDialog'
 import ClipboardPanel from './components/ClipboardPanel'
 import ConfirmDialog, { type ConfirmRequest } from './components/ConfirmDialog'
 import DownloadTable from './components/DownloadTable'
@@ -20,12 +20,15 @@ import Toasts from './components/Toasts'
 import ToolUpdateDialog from './components/ToolUpdateDialog'
 import Toolbar, { type ToolbarActions } from './components/Toolbar'
 import Dropzone from './components/Dropzone'
-import PlaylistDialog from './components/PlaylistDialog'
+import ProfileChannelDialog from './components/ProfileChannelDialog'
 import { useT } from './i18n'
 import { useAppearance } from './lib/use-appearance'
 import { buildDisplayRows } from '@shared/groups'
+import { instagramLink } from '@shared/instagram-link'
+import { xProfileUrl } from '@shared/x-post'
 import { orderedQueueIds } from '@shared/queue-order'
-import { looksLikePlaylistInput, looksLikeTorrentInput, looksLikeYouTubeInput } from './lib/format'
+import { looksLikeTorrentInput, looksLikeYouTubeInput } from './lib/format'
+import { profilePlatformForUrl } from './store/profiles'
 import type { ClipboardItem, ToolStatus } from '@shared/types'
 
 /**
@@ -67,9 +70,10 @@ export default function App(): React.ReactElement {
   const pending = useApp((s) => s.pending)
 
   const [addOpen, setAddOpen] = useState(false)
+  const [addMode, setAddMode] = useState<AddUrlMode>('url')
   const [saveAsUrl, setSaveAsUrl] = useState<string | null>(null)
-  /** A playlist or channel link, which stands for many downloads rather than one. */
-  const [playlistUrl, setPlaylistUrl] = useState<string | null>(null)
+  /** An Instagram profile, Twitter profile, or YouTube channel/playlist opened in the unified grid dialog. */
+  const [profileUrl, setProfileUrl] = useState<string | null>(null)
   /**
    * Torrents Windows asked Draco to open, beyond the one on screen. Selecting
    * several `.torrent` files and pressing Enter launches one process per file,
@@ -132,12 +136,12 @@ export default function App(): React.ReactElement {
   }, [init])
 
   useEffect(() => {
-    if (saveAsUrl || playlistUrl || openQueue.length === 0) return
+    if (saveAsUrl || profileUrl || openQueue.length === 0) return
     const next = openQueue[0]
     setOpenQueue((queue) => queue.slice(1))
-    if (looksLikePlaylistInput(next)) setPlaylistUrl(next)
+    if (profilePlatformForUrl(next)) setProfileUrl(next)
     else setSaveAsUrl(next)
-  }, [openQueue, saveAsUrl, playlistUrl])
+  }, [openQueue, saveAsUrl, profileUrl])
 
   const hasActiveTasks = useMemo(
     () => tasks.some((t) => t.status === 'downloading' || t.status === 'probing' || t.status === 'processing' || t.status === 'scanning'),
@@ -219,16 +223,18 @@ export default function App(): React.ReactElement {
    * is why the playlist dialog was very nearly unreachable.
    */
   const openUrl = useCallback((value: string): void => {
-    if (looksLikePlaylistInput(value)) setPlaylistUrl(value)
+    if (profilePlatformForUrl(value)) setProfileUrl(value)
     else setSaveAsUrl(value)
   }, [])
 
   const addUrls = useCallback((urls: string[], source: 'paste' | 'drop'): void => {
     // A page URL is not a media file. Keep the normal file batch fast, while
-    // each YouTube link goes through the same quality/playlist picker as a
-    // single pasted link instead of saving the watch page's HTML.
-    const media = urls.filter(looksLikeYouTubeInput)
-    const direct = urls.filter((url) => !looksLikeYouTubeInput(url))
+    // each YouTube/Instagram/Twitter link goes through the picker instead of
+    // saving the page's HTML.
+    const isMediaPage = (url: string): boolean =>
+      looksLikeYouTubeInput(url) || Boolean(instagramLink(url)) || Boolean(xProfileUrl(url))
+    const media = urls.filter(isMediaPage)
+    const direct = urls.filter((url) => !isMediaPage(url))
     if (media.length > 0) setOpenQueue((queue) => [...queue, ...media])
     if (direct.length === 0) return
     void window.api.addDownloads(direct.map((url) => ({ url })))
@@ -414,6 +420,11 @@ export default function App(): React.ReactElement {
           {categories.length > 0 && <optgroup label={t('categories')}>
             {categories.map((category) => <option key={category.id} value={`cat:${category.id}`}>{category.name}</option>)}
           </optgroup>}
+          <optgroup label={t('profilesChannels')}>
+            <option value="platform:youtube">YouTube</option>
+            <option value="platform:instagram">Instagram</option>
+            <option value="platform:x">Twitter</option>
+          </optgroup>
           {queues.length > 0 && <optgroup label={t('queues')}>
             {queues.map((queue) => <option key={queue.id} value={`queue:${queue.id}`}>{queue.name}</option>)}
           </optgroup>}
@@ -426,10 +437,9 @@ export default function App(): React.ReactElement {
           {sidebar === 'clipboard' ? (
             <ClipboardPanel
               onDownload={(item) => {
-                // A playlist copied to the clipboard reaches the inbox like any
-                // other link and must still open as a playlist from here.
-                if (looksLikePlaylistInput(item.url)) {
-                  setPlaylistUrl(item.url)
+                if (item.kind === 'instagram-profile' || profilePlatformForUrl(item.url)) {
+                  setClipboardDownload(item)
+                  setProfileUrl(item.url)
                   return
                 }
                 setClipboardDownload(item)
@@ -443,6 +453,11 @@ export default function App(): React.ReactElement {
               onDetails={setDetailId}
               onGroupDetails={setGroupDetailId}
               onDelete={requestDelete}
+              onAddPlatform={(platform) => {
+                setAddMode(platform)
+                setAddOpen(true)
+              }}
+              onOpenProfile={(url) => setProfileUrl(url)}
             />
           )}
         </main>
@@ -452,7 +467,11 @@ export default function App(): React.ReactElement {
 
       {addOpen && (
         <AddUrlDialog
-          onClose={() => setAddOpen(false)}
+          initialMode={addMode}
+          onClose={() => {
+            setAddOpen(false)
+            setAddMode('url')
+          }}
           onSubmit={(urls) => {
             // One URL gets the Save As step; a pasted list would turn that into
             // a dialog per line, so those are filed by category and started.
@@ -467,12 +486,20 @@ export default function App(): React.ReactElement {
         />
       )}
 
-      {playlistUrl && (
-        <PlaylistDialog
-          key={playlistUrl}
-          url={playlistUrl}
-          onClose={() => setPlaylistUrl(null)}
+      {profileUrl && (
+        <ProfileChannelDialog
+          key={`${profileUrl}:${clipboardDownload?.id ?? ''}`}
+          url={profileUrl}
+          clipboardItem={clipboardDownload ?? undefined}
           onSingleVideo={(single) => setSaveAsUrl(single)}
+          onAdded={clipboardDownload ? () => {
+            void window.api.removeClipboardItem(clipboardDownload.id)
+            setClipboardDownload(null)
+          } : undefined}
+          onClose={() => {
+            setClipboardDownload(null)
+            setProfileUrl(null)
+          }}
         />
       )}
 
@@ -487,7 +514,7 @@ export default function App(): React.ReactElement {
           } : undefined}
           onPlaylist={(playlist) => {
             setClipboardDownload(null)
-            setPlaylistUrl(playlist)
+            setProfileUrl(playlist)
           }}
           onClose={() => {
             setClipboardDownload(null)

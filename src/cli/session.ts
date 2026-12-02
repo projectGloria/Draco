@@ -47,7 +47,7 @@ import { cleanTitle, isTemplate, renderTemplate, type TemplateFields } from './t
 export type Resolved =
   | { type: 'direct'; url: string }
   | { type: 'choice'; pageUrl: string; title: string; variants: MediaVariant[]; meta: Meta }
-  | { type: 'assets'; pageUrl: string; title: string; variants: MediaVariant[]; meta: Meta }
+  | { type: 'assets'; profileFolder?: string; pageUrl: string; title: string; variants: MediaVariant[]; meta: Meta }
   | { type: 'playlist'; pageUrl: string; title: string; entries: Array<{ url: string; title: string }> }
 
 /** What an output template can say about an item besides its title. */
@@ -91,6 +91,9 @@ const PHOTO_CONTAINERS = new Set(['jpg', 'jpeg', 'png', 'webp', 'gif'])
  * variants separate files. An explicit `-f` always means "pick one".
  */
 function classifyMedia(pageUrl: string, media: YouTubeResolution, formatExplicit: boolean): Resolved {
+  if (media.profileFolder) {
+    return { type: 'assets', profileFolder: media.profileFolder, pageUrl, title: media.title, variants: media.variants, meta: metaOf(media) }
+  }
   const extracted = media.variants.filter((v) => v.youtube)
   if (extracted.length > 0) {
     return { type: 'choice', pageUrl, title: media.title, variants: extracted, meta: metaOf(media) }
@@ -139,7 +142,9 @@ async function resolveInput(input: string, options: CliOptions, timeoutMs: numbe
 
   if (isSupportedMediaPageUrl(url)) {
     status.set('Getting download details…')
-    return classifyMedia(url, await resolveMediaPage(url, { referer: url }), options.formatExplicit)
+    const media = await resolveMediaPage(url, { referer: url })
+    if (media.warning) status.info(media.warning)
+    return classifyMedia(url, media, options.formatExplicit)
   }
 
   const kind = kindForUrl(url)
@@ -215,6 +220,7 @@ function fieldsFor(title: string, variant: MediaVariant | undefined, meta: Meta,
 
 /** Port of the GUI's page-asset naming: keep real names, prefix generic ones. */
 function assetFilename(groupName: string, variant: MediaVariant): string {
+  if (variant.filename) return variant.filename
   let original = variant.label || 'download'
   try {
     original = decodeURIComponent(new URL(variant.url).pathname.split('/').filter(Boolean).pop() || '') || original
@@ -797,7 +803,11 @@ export function createSession(config: SessionConfig): Session {
           break
         }
         const group = folderName(resolved.title)
-        const target = picked.length > 1 ? join(dir, group) : dir
+        const target = resolved.profileFolder
+          ? join(dir, 'Instagram', group)
+          : picked.length > 1
+            ? join(dir, group)
+            : dir
         reporter.info(`${verb} ${resolved.title} · ${picked.length} file${picked.length === 1 ? '' : 's'}`)
         for (const v of picked) {
           const name = assetFilename(group, v)

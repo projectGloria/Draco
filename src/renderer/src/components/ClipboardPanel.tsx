@@ -69,6 +69,9 @@ function ClipboardRow({
           {item.filename ?? (item.status === 'fetching' ? t('readingLink') : item.url)}
         </div>
         <div className="text-[10.5px] text-faint flex items-center gap-2 mt-0.5 min-w-0">
+          {item.instagramProfile && (
+            <span className="shrink-0 text-muted">@{item.instagramProfile.username}</span>
+          )}
           <span className="truncate" title={item.url}>{hostOf(item.url) || item.url}</span>
           {item.size != null && <span className="tnum shrink-0">{formatBytes(item.size)}</span>}
           {/* A listing has no size, so its length is the useful figure there. */}
@@ -77,7 +80,14 @@ function ClipboardRow({
               {t('videoCount', { count: item.playlist.count })}
             </span>
           )}
-          <span className="uppercase shrink-0">{item.kind}</span>
+          {item.media && (item.media.profileFolder || item.media.variants.length > 1) && (
+            <span className="tnum shrink-0">
+              {t('fileCount', { count: item.media.variants.length })}
+            </span>
+          )}
+          <span className="uppercase shrink-0">
+            {item.kind === 'instagram-profile' ? t('instagramProfile') : item.kind}
+          </span>
         </div>
         {item.status === 'error' && (
           <div className="text-[10.5px] text-warn truncate mt-1" title={item.error ?? ''}>
@@ -103,7 +113,7 @@ function ClipboardRow({
           disabled={item.status !== 'ready'}
           onClick={() => onDownload(item)}
         >
-          Download
+          {item.kind === 'instagram-profile' ? t('details') : 'Download'}
         </button>
         <button
           className="w-8 h-8 rounded-lg grid place-items-center text-faint hover:text-danger hover:bg-white/[0.06]"
@@ -119,23 +129,30 @@ function ClipboardRow({
 
 function ClipboardPreview({ item }: { item: ClipboardItem }): React.ReactElement {
   const resolution = item.youtube ?? item.media
-  const previewOf = item.kind === 'youtube' || item.kind === 'media' || item.kind === 'playlist'
+  const isProfile = item.kind === 'instagram-profile'
+  const previewOf = isProfile || item.kind === 'youtube' || item.kind === 'media' || item.kind === 'playlist'
   /*
    * A playlist row has no resolution of its own - `prepareClipboardItem` keeps
    * a listing rather than a video - so it falls back to the id in the link,
    * which for `watch?v=X&list=Y` is a real video and for a bare `list=` is
    * nothing. `useThumbnail` is happy with null and simply draws the site icon.
    */
-  const thumbnailUrl = previewOf
-    ? resolution?.thumbnailUrl ?? youtubeThumbnailUrl(resolution?.id ?? item.url)
-    : null
+  const thumbnailUrl = isProfile
+    ? item.instagramProfile?.avatarUrl ?? null
+    : previewOf
+      ? resolution?.thumbnailUrl ?? youtubeThumbnailUrl(resolution?.id ?? item.url)
+      : null
   // Unconditional: a hook cannot sit behind the `previewOf` branch below.
   const thumbnail = useThumbnail(thumbnailUrl)
 
   if (previewOf) {
-    const previewClass = item.kind === 'media' ? 'w-[54px] h-[54px]' : 'w-24 h-[54px]'
+    const previewClass = isProfile
+      ? 'w-12 h-12 rounded-full'
+      : item.kind === 'media'
+        ? 'w-[54px] h-[54px] rounded-lg'
+        : 'w-24 h-[54px] rounded-lg'
     return (
-      <div className={`${previewClass} rounded-lg bg-black/30 border border-line overflow-hidden grid place-items-center shrink-0`}>
+      <div className={`${previewClass} bg-black/30 border border-line overflow-hidden grid place-items-center shrink-0`}>
         {thumbnail ? (
           <img src={thumbnail} alt="" draggable={false} className="w-full h-full object-cover" />
         ) : (

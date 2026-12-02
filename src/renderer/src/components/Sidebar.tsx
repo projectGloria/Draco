@@ -2,6 +2,7 @@ import CategoryIcon from './CategoryIcon'
 import { useState } from 'react'
 import { useShallow } from 'zustand/react/shallow'
 import { useApp } from '../store/app'
+import { useProfileSessions } from '../store/profiles'
 import { reportError } from '../store/toasts'
 import { useT } from '../i18n'
 import type { Queue } from '@shared/types'
@@ -14,10 +15,14 @@ import {
   ChevronIcon,
   ClipboardIcon,
   DownloadIcon,
+  InstagramIcon,
   ListIcon,
   PlayIcon,
-  StopAllIcon
+  StopAllIcon,
+  XIcon,
+  YouTubeIcon
 } from './Icons'
+import { taskPlatform } from '@shared/platform'
 
 /**
  * IDM's tree, with the counts it never showed you. Categories come from the
@@ -76,6 +81,11 @@ export default function Sidebar({
           const key = 'cat:' + task.categoryId
           out[key] = (out[key] ?? 0) + 1
         }
+        const platform = taskPlatform(task)
+        if (platform) {
+          const key = 'platform:' + platform
+          out[key] = (out[key] ?? 0) + 1
+        }
       }
 
       return out
@@ -86,7 +96,20 @@ export default function Sidebar({
   const unfinished = counts.unfinished
   const finished = total - unfinished
 
+  const profileCounts = useProfileSessions(
+    useShallow((s) => {
+      const out = { youtube: 0, instagram: 0, x: 0 }
+      for (const session of Object.values(s.sessions)) {
+        if (session.platform === 'youtube') out.youtube++
+        else if (session.platform === 'instagram') out.instagram++
+        else if (session.platform === 'x') out.x++
+      }
+      return out
+    })
+  )
+
   const [openCategories, setOpenCategories] = useState(true)
+  const [openProfiles, setOpenProfiles] = useState(true)
   const [openQueues, setOpenQueues] = useState(true)
   const [menu, setMenu] = useState<{ queue: Queue; at: MenuPosition } | null>(null)
   const [renameId, setRenameId] = useState<string | null>(null)
@@ -176,6 +199,40 @@ export default function Sidebar({
             onClick={() => setSidebar('cat:' + category.id)}
           />
         ))}
+
+      <Section
+        label={t('profilesChannels')}
+        open={openProfiles}
+        onToggle={() => setOpenProfiles((v) => !v)}
+      />
+      {openProfiles && (
+        <>
+          <Item
+            indent
+            icon={<YouTubeIcon className="w-[15px] h-[15px]" />}
+            label="YouTube"
+            count={(counts['platform:youtube'] ?? 0) + profileCounts.youtube}
+            active={sidebar === 'platform:youtube'}
+            onClick={() => setSidebar('platform:youtube')}
+          />
+          <Item
+            indent
+            icon={<InstagramIcon className="w-[15px] h-[15px]" />}
+            label="Instagram"
+            count={(counts['platform:instagram'] ?? 0) + profileCounts.instagram}
+            active={sidebar === 'platform:instagram'}
+            onClick={() => setSidebar('platform:instagram')}
+          />
+          <Item
+            indent
+            icon={<XIcon className="w-[14px] h-[14px]" />}
+            label="Twitter"
+            count={(counts['platform:x'] ?? 0) + profileCounts.x}
+            active={sidebar === 'platform:x'}
+            onClick={() => setSidebar('platform:x')}
+          />
+        </>
+      )}
 
       <div className="h-2" />
 

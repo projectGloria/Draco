@@ -2,10 +2,15 @@ import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { ColumnId, DownloadTask, TaskStatus } from '@shared/types'
 import { displaySource } from '@shared/display-source'
 import { formatBytes, formatEta, formatPercent, formatSpeed, formatWhen, percent } from '../lib/format'
+import { useThumbnail } from '../lib/icons'
+import { instagramLink } from '@shared/instagram-link'
+import { xProfileUrl } from '@shared/x-post'
+import type { PlatformId } from '@shared/platform'
 import type { DisplayRow, TaskGroup } from '@shared/groups'
 import { isQuotaHold } from '@shared/quota'
 import { moveQueueItem, orderedQueueIds } from '@shared/queue-order'
 import { useApp } from '../store/app'
+import { useProfileSessions, type ProfileSession } from '../store/profiles'
 import { useT, type TKey } from '../i18n'
 import { reportError, toast } from '../store/toasts'
 import ContextMenu, { type MenuItem, type MenuPosition } from './ContextMenu'
@@ -19,14 +24,18 @@ import {
   ExternalLinkIcon,
   FolderIcon,
   InfoIcon,
+  InstagramIcon,
   LayersIcon,
   PauseIcon,
   PlayIcon,
+  PlusIcon,
   RefreshIcon,
   SortArrow,
   StopCircleIcon,
   TorrentIcon,
-  TrashIcon
+  TrashIcon,
+  XIcon,
+  YouTubeIcon
 } from './Icons'
 import ProgressBar from './ProgressBar'
 
@@ -86,7 +95,9 @@ export default function DownloadTable({
   display,
   onDetails,
   onGroupDetails,
-  onDelete
+  onDelete,
+  onAddPlatform,
+  onOpenProfile
 }: {
   /** The flat task list, for selection ranges and keyboard commands. */
   rows: DownloadTask[]
@@ -99,11 +110,29 @@ export default function DownloadTable({
   /** Opens the group's properties window - the batch equivalent of a torrent's. */
   onGroupDetails(groupId: string): void
   onDelete(ids: string[]): void
+  onAddPlatform?(platform: PlatformId): void
+  onOpenProfile?(url: string): void
 }): React.ReactElement {
   const t = useT()
   const settings = useApp((s) => s.settings)
   const queues = useApp((s) => s.queues)
   const sidebar = useApp((s) => s.sidebar)
+  const activePlatform: PlatformId | null =
+    sidebar === 'platform:youtube'
+      ? 'youtube'
+      : sidebar === 'platform:instagram'
+        ? 'instagram'
+        : sidebar === 'platform:x'
+          ? 'x'
+          : null
+  const allProfileSessions = useProfileSessions((s) => s.sessions)
+  const removeProfileSession = useProfileSessions((s) => s.removeSession)
+  const platformSessions = useMemo(() => {
+    if (!activePlatform) return []
+    return Object.values(allProfileSessions)
+      .filter((s) => s.platform === activePlatform)
+      .sort((a, b) => b.updatedAt - a.updatedAt)
+  }, [activePlatform, allProfileSessions])
   const activeQueue = queues.find((queue) => sidebar === `queue:${queue.id}`)
   const [dropTarget, setDropTarget] = useState<string | null>(null)
   const selection = useApp((s) => s.selection)
@@ -759,6 +788,18 @@ export default function DownloadTable({
           </div>
         </header>
       )}
+      {activePlatform && platformSessions.length > 0 && (
+        <FetchedProfilesStrip
+          platform={activePlatform}
+          sessions={platformSessions}
+          onOpen={(url) => onOpenProfile?.(url)}
+          onRemove={removeProfileSession}
+          onAdd={onAddPlatform ? () => onAddPlatform(activePlatform) : undefined}
+        />
+      )}
+      {activePlatform && platformSessions.length > 0 && rows.length === 0 ? (
+        <div className="flex-1 min-h-0" />
+      ) : (
       <div
         className="flex-1 min-h-0 overflow-auto relative"
         ref={body}
@@ -829,7 +870,7 @@ export default function DownloadTable({
           </div>
 
           {rows.length === 0 ? (
-            <EmptyState />
+            <EmptyState sidebar={sidebar} onAddPlatform={onAddPlatform} />
           ) : (
             <div className="relative" style={{ height: display.length * ROW_HEIGHT }}>
               {visibleRows.map((row, offset) => row.kind === 'group' ? (
@@ -890,6 +931,7 @@ export default function DownloadTable({
           )}
         </div>
       </div>
+      )}
 
       {menu && <ContextMenu at={menu.at} items={menu.items} onClose={() => setMenu(null)} />}
     </div>
@@ -927,6 +969,13 @@ const GroupRow = memo(function GroupRow({
   onMenu(event: React.MouseEvent, group: TaskGroup): void
   onNavigate(index: number, key: string): void
 }): React.ReactElement {
+  const sourceUrl = group.summary.sourceUrl ?? group.summary.youtube?.pageUrl ?? group.summary.url
+  const showAvatar = Boolean(
+    group.summary.thumbnailUrl &&
+    (instagramLink(sourceUrl) || xProfileUrl(sourceUrl) || Boolean(group.summary.youtube))
+  )
+  const avatar = useThumbnail(showAvatar ? group.summary.thumbnailUrl ?? null : null)
+
   return (
     <div
       className="download-row absolute left-0 right-0 h-[30px] border-b border-line grid select-none cursor-pointer"
@@ -957,10 +1006,20 @@ const GroupRow = memo(function GroupRow({
     >
       {columns.map((id) => id === 'name' ? (
         <div key={id} className="px-2.5 text-[12px] truncate min-w-0 flex items-center gap-2">
-          <SiteIcon
-            url={group.summary.sourceUrl ?? group.summary.youtube?.pageUrl ?? group.summary.url}
-            className="w-4 h-4 shrink-0"
-          />
+          <span className="shrink-0 flex items-center gap-1.5">
+            <SiteIcon
+              url={sourceUrl}
+              className="w-4 h-4 shrink-0"
+            />
+            {showAvatar && avatar && (
+              <img
+                src={avatar}
+                alt=""
+                draggable={false}
+                className="w-[18px] h-[18px] rounded-full object-cover border border-line shrink-0"
+              />
+            )}
+          </span>
           <span className="truncate font-medium text-[var(--accent)]">{group.name}</span>
           <span className="shrink-0 tnum text-[11px] text-faint">{group.tasks.length} files</span>
         </div>
@@ -1217,8 +1276,188 @@ function representativeTorrentFile(task: DownloadTask): string {
   return largest?.path ?? task.selectedFiles?.find((path) => /\.[a-z0-9]{1,10}$/i.test(path)) ?? task.filename
 }
 
-function EmptyState(): React.ReactElement {
+const PLATFORM_META: Record<PlatformId, { label: string; Icon: React.ComponentType<{ className?: string }> }> = {
+  youtube: { label: 'YouTube', Icon: YouTubeIcon },
+  instagram: { label: 'Instagram', Icon: InstagramIcon },
+  x: { label: 'Twitter', Icon: XIcon }
+}
+
+function FetchedProfilesStrip({
+  platform,
+  sessions,
+  onOpen,
+  onRemove,
+  onAdd
+}: {
+  platform: PlatformId
+  sessions: ProfileSession[]
+  onOpen(url: string): void
+  onRemove(key: string): void
+  onAdd?(): void
+}): React.ReactElement {
   const t = useT()
+  const { label, Icon } = PLATFORM_META[platform]
+
+  return (
+    <section className="shrink-0 border-b border-line bg-white/[0.018] px-4 py-3">
+      <div className="flex items-center justify-between gap-2 mb-2.5">
+        <div className="flex items-center gap-2 text-[11px] font-semibold uppercase tracking-[0.45px] text-faint">
+          <Icon className="w-3.5 h-3.5" />
+          <span>{t('fetchedProfilesHeading', { platform: label })}</span>
+          <span className="tnum px-1.5 py-px rounded-full bg-white/[0.06] text-[10px]">
+            {sessions.length}
+          </span>
+        </div>
+        {onAdd && (
+          <button
+            type="button"
+            onClick={onAdd}
+            className="h-7 px-2.5 rounded-lg border border-line bg-white/[0.03] hover:bg-white/[0.08] hover:border-[var(--accent-line)] text-[11.5px] font-medium text-ink inline-flex items-center gap-1.5 transition-colors"
+          >
+            <PlusIcon className="w-3 h-3" />
+            {t('addPlatformAction', { platform: label })}
+          </button>
+        )}
+      </div>
+
+      <div className="grid grid-cols-[repeat(auto-fill,minmax(220px,1fr))] gap-2 max-h-[210px] overflow-y-auto pr-0.5">
+        {sessions.map((session) => (
+          <FetchedProfileCard
+            key={session.key}
+            session={session}
+            Icon={Icon}
+            onOpen={() => onOpen(session.url)}
+            onRemove={() => onRemove(session.key)}
+          />
+        ))}
+      </div>
+    </section>
+  )
+}
+
+const FetchedProfileCard = memo(function FetchedProfileCard({
+  session,
+  Icon,
+  onOpen,
+  onRemove
+}: {
+  session: ProfileSession
+  Icon: React.ComponentType<{ className?: string }>
+  onOpen(): void
+  onRemove(): void
+}): React.ReactElement {
+  const t = useT()
+  const avatar = useThumbnail(session.profile.avatarUrl)
+
+  const statusText =
+    session.status === 'fetching'
+      ? session.limit
+        ? t('fetchingShortLimit', { count: session.postCount, limit: session.limit })
+        : t('fetchingShort', { count: session.postCount })
+      : session.status === 'error'
+        ? t('statusError')
+        : t('cachedItemsCount', { count: session.variants.length })
+
+  return (
+    <div
+      role="button"
+      tabIndex={0}
+      onClick={onOpen}
+      onKeyDown={(event) => {
+        if (event.key === 'Enter' || event.key === ' ') {
+          event.preventDefault()
+          onOpen()
+        }
+      }}
+      title={`${session.profile.displayName} (@${session.profile.username})\n${session.profile.url}`}
+      className="group relative flex items-center gap-2.5 px-2.5 py-2 rounded-xl border border-line bg-white/[0.025] hover:bg-white/[0.06] hover:border-[var(--accent-line)] transition-all cursor-pointer text-left"
+    >
+      <div className="w-9 h-9 rounded-full bg-black/30 border border-line overflow-hidden grid place-items-center shrink-0 text-muted">
+        {avatar ? (
+          <img src={avatar} alt="" draggable={false} className="w-full h-full object-cover" />
+        ) : (
+          <Icon className="w-4 h-4" />
+        )}
+      </div>
+
+      <div className="min-w-0 flex-1 pr-5">
+        <div className="text-[12px] font-semibold text-ink truncate">
+          {session.profile.displayName || session.profile.username}
+        </div>
+        <div className="text-[10.5px] text-faint flex items-center gap-1.5 truncate mt-0.5">
+          {session.status === 'fetching' && (
+            <span className="w-2.5 h-2.5 rounded-full border-2 border-faint border-t-[var(--accent)] animate-spin shrink-0" />
+          )}
+          <span className={session.status === 'error' ? 'text-warn truncate' : 'truncate tnum'}>
+            @{session.profile.username} · {statusText}
+          </span>
+        </div>
+      </div>
+
+      <button
+        type="button"
+        aria-label={t('remove')}
+        title={t('remove')}
+        onClick={(event) => {
+          event.stopPropagation()
+          onRemove()
+        }}
+        className="absolute top-1.5 right-1.5 w-5 h-5 rounded-md grid place-items-center text-faint opacity-0 group-hover:opacity-100 hover:text-ink hover:bg-white/[0.1] transition-all"
+      >
+        <CloseIcon className="w-3 h-3" />
+      </button>
+    </div>
+  )
+})
+
+function EmptyState({
+  sidebar,
+  onAddPlatform
+}: {
+  sidebar: string
+  onAddPlatform?(platform: PlatformId): void
+}): React.ReactElement {
+  const t = useT()
+  const platform: PlatformId | null =
+    sidebar === 'platform:youtube'
+      ? 'youtube'
+      : sidebar === 'platform:instagram'
+        ? 'instagram'
+        : sidebar === 'platform:x'
+          ? 'x'
+          : null
+
+  if (platform && onAddPlatform) {
+    const { label, Icon } = PLATFORM_META[platform]
+    return (
+      <div className="py-24 grid place-items-center text-center fade-up">
+        <button
+          type="button"
+          onClick={() => onAddPlatform(platform)}
+          className="group flex flex-col items-center gap-3 px-8 py-6 rounded-2xl border border-line bg-white/[0.02] hover:bg-white/[0.05] hover:border-[var(--accent-line)] active:scale-[0.98] transition-all cursor-pointer"
+        >
+          <div className="relative">
+            <div
+              className="w-14 h-14 rounded-2xl grid place-items-center transition-colors"
+              style={{ background: 'var(--accent-soft)', color: 'var(--accent)' }}
+            >
+              <Icon className="w-7 h-7" />
+            </div>
+            <span
+              className="absolute -right-1.5 -bottom-1.5 w-6 h-6 rounded-full grid place-items-center text-white shadow-sm border-2 border-[var(--bg-0)]"
+              style={{ background: 'var(--accent)' }}
+            >
+              <PlusIcon className="w-3.5 h-3.5" />
+            </span>
+          </div>
+          <span className="text-[13px] font-semibold text-ink">
+            {t('addPlatformAction', { platform: label })}
+          </span>
+        </button>
+      </div>
+    )
+  }
+
   return (
     <div className="py-20 grid place-items-center text-center fade-up">
       <div

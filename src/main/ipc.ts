@@ -42,8 +42,11 @@ import { couldBeHtmlPageUrl, isSupportedMediaPageUrl } from './media-url.ts'
 import { getToolStatus, updateTool } from './tools.ts'
 import { checkForUpdates } from './update.ts'
 import { chosenYouTubeUrls, isSupportedYouTubeUrl } from './youtube-url.ts'
-import { xPostUrl } from '../shared/x-post.ts'
-import { getYouTubePrimeStatus, resolveMediaPage, resolvePlaylist, resolveYouTube } from './youtube.ts'
+import { instagramLink } from '../shared/instagram-link.ts'
+import { xPostUrl, xProfileUrl } from '../shared/x-post.ts'
+import { resolveInstagramProfilePreview, streamInstagramProfile, type InstagramStreamHandle } from './instagram.ts'
+import { streamTwitterProfile } from './twitter.ts'
+import { getYouTubePrimeStatus, resolveMediaPage, resolvePlaylist, resolveYouTube, resolveYouTubeChannelPreview, streamYouTubeChannel } from './youtube.ts'
 import { MAX_PLAYLIST_ENTRIES, isPlaylistUrl, singleVideoUrl, type PlaylistEntry } from './youtube-playlist.ts'
 import { iconForExtension, iconForSite } from './icons.ts'
 import { thumbnailFor } from './thumbnails.ts'
@@ -120,6 +123,8 @@ export interface AppContext {
    * `require` produced a specifier no bundle ever contains.
    */
   setClipboardWatch(enabled: boolean): void
+  /** Clears a dismissed URL from the clipboard watcher so re-copying it is caught. */
+  forgetClipboardUrl?(url: string): void
 }
 
 function publishClipboard(ctx: AppContext): void {
@@ -144,16 +149,19 @@ export function prepareClipboardItem(ctx: AppContext, rawUrl: string, existingId
     item = ctx.clipboardItems.find((entry) => entry.url === url)
     if (!item) {
       const now = Date.now()
+      const ig = instagramLink(url)
       item = {
         id: randomUUID(),
         url,
         kind: isPlaylistUrl(url)
           ? 'playlist'
-          : isSupportedYouTubeUrl(url)
-          ? 'youtube'
-          : isSupportedMediaPageUrl(url)
-            ? 'media'
-            : kindForUrl(url) === 'torrent' ? 'torrent' : 'file',
+          : ig?.kind === 'profile'
+            ? 'instagram-profile'
+            : isSupportedYouTubeUrl(url)
+              ? 'youtube'
+              : isSupportedMediaPageUrl(url)
+                ? 'media'
+                : kindForUrl(url) === 'torrent' ? 'torrent' : 'file',
         status: 'fetching',
         createdAt: now,
         updatedAt: now,
@@ -197,6 +205,18 @@ export function prepareClipboardItem(ctx: AppContext, rawUrl: string, existingId
         target.media = undefined
         target.probe = undefined
         target.filename = listing.title
+        target.size = null
+        target.mimeType = null
+      } else if (target.kind === 'instagram-profile') {
+        const ig = instagramLink(target.url)
+        if (!ig || ig.kind !== 'profile') throw new Error('Invalid Instagram profile link')
+        const preview = await resolveInstagramProfilePreview(ig, getSettings().cookiesFromBrowser)
+        target.instagramProfile = preview
+        target.playlist = undefined
+        target.youtube = undefined
+        target.media = undefined
+        target.probe = undefined
+        target.filename = preview.displayName || preview.username
         target.size = null
         target.mimeType = null
       } else if (target.kind === 'youtube') {
@@ -245,7 +265,7 @@ export function prepareClipboardItem(ctx: AppContext, rawUrl: string, existingId
       target.error = error instanceof Error ? error.message : String(error)
     }
     target.updatedAt = Date.now()
-    publishClipboard(ctx)
+    if (ctx.clipboardItems.includes(target)) publishClipboard(ctx)
   })()
 }
 
@@ -310,6 +330,25 @@ export function pushPendingHandoff(ctx: AppContext, request: HandoffRequest): vo
   ctx.pendingHandoffs.push(request)
 }
 
+function sanitizeGroupFolder(value: string | undefined): string {
+  if (!value) return ''
+  return value
+    .split(/[/\\]+/)
+    .map((segment) => sanitizeFilename(segment).replace(/^\.+|[. ]+$/g, '').slice(0, 80))
+    .filter(Boolean)
+    .join('/')
+    .slice(0, 120)
+}
+
+function stripGroupFolder(dir: string, groupFolder: string | undefined): string {
+  if (!groupFolder) return dir
+  let base = dir
+  for (const _segment of groupFolder.split(/[/\\]+/).filter(Boolean)) {
+    base = dirname(base)
+  }
+  return base
+}
+
 /**
  * Builds a task from a submission, filing it into the category folder its name
  * and MIME type imply. `onProbed` runs this again once the real filename is
@@ -342,10 +381,10 @@ export function placeTask(input: NewDownload): DownloadTask {
         input.categoryId ?? settings.defaultCategoryId,
         url
       )
-  const groupFolder = input.groupFolder
-    ? sanitizeFilename(input.groupFolder).replace(/^\.+|[. ]+$/g, '').slice(0, 120)
-    : ''
-  const groupedDir = groupFolder ? normalizeDownloadDirectory(join(dir, groupFolder)) : dir
+  const groupFolder = sanitizeGroupFolder(input.groupFolder)
+  const groupedDir = groupFolder
+    ? normalizeDownloadDirectory(join(dir, ...groupFolder.split('/')))
+    : dir
 
   return createTask({
     url,
@@ -440,7 +479,7 @@ export function refileTask(task: DownloadTask): void {
   )
 
   task.dir = task.groupFolder
-    ? normalizeDownloadDirectory(join(dir, task.groupFolder))
+    ? normalizeDownloadDirectory(join(dir, ...task.groupFolder.split('/')))
     : dir
   task.categoryId = categoryId
 }
@@ -717,14 +756,94 @@ export function registerIpc(ctx: AppContext): void {
     return resolveMediaPage(pageUrl, { ...headers, referer: headers?.referer ?? pageUrl })
   })
 
+  const profileStreams = new Map<string, InstagramStreamHandle>()
+  handle('profile:start', async (rawUrl: string, rawLimit: number | null) => {
+    const url = validateUrl(rawUrl)
+    const sessionId = randomUUID()
+    const limit = typeof rawLimit === 'number' && Number.isFinite(rawLimit) && rawLimit > 0
+      ? Math.floor(rawLimit)
+      : null
+    const browser = getSettings().cookiesFromBrowser
+
+    const ig = instagramLink(url)
+    if (ig && ig.kind === 'profile') {
+      const cached = ctx.clipboardItems.find(
+        (entry) => entry.instagramProfile?.username.toLowerCase() === ig.name.toLowerCase()
+      )?.instagramProfile
+      const baseProfile = cached ?? await resolveInstagramProfilePreview(ig, browser)
+      const profile = { ...baseProfile, platform: 'instagram' as const }
+      const stream = streamInstagramProfile(ig, browser, {
+        limit,
+        onProgress: (event) => {
+          send('profile:progress', { sessionId, ...event })
+        }
+      })
+      profileStreams.set(sessionId, stream)
+      void stream.done.finally(() => {
+        profileStreams.delete(sessionId)
+      })
+      return { sessionId, profile }
+    }
+
+    const xProfile = xProfileUrl(url)
+    if (xProfile) {
+      const profile = {
+        username: xProfile.username,
+        displayName: xProfile.username,
+        avatarUrl: null,
+        url: `https://x.com/${xProfile.username}`,
+        platform: 'x' as const
+      }
+      const stream = streamTwitterProfile(xProfile, browser, {
+        limit,
+        onProgress: (event) => {
+          send('profile:progress', { sessionId, ...event })
+        }
+      })
+      profileStreams.set(sessionId, stream)
+      void stream.done.finally(() => {
+        profileStreams.delete(sessionId)
+      })
+      return { sessionId, profile }
+    }
+
+    if (isPlaylistUrl(url)) {
+      const profile = await resolveYouTubeChannelPreview(url)
+      const stream = streamYouTubeChannel(url, profile, {
+        limit,
+        onProgress: (event) => {
+          send('profile:progress', { sessionId, ...event })
+        }
+      })
+      profileStreams.set(sessionId, stream)
+      void stream.done.finally(() => {
+        profileStreams.delete(sessionId)
+      })
+      return { sessionId, profile }
+    }
+
+    throw new Error('Not a supported Instagram, Twitter, or YouTube profile/channel link')
+  })
+
+  handle('profile:stop', (sessionId: string) => {
+    if (typeof sessionId !== 'string') return
+    const stream = profileStreams.get(sessionId)
+    if (stream) {
+      stream.stop()
+      profileStreams.delete(sessionId)
+    }
+  })
+
   handle('clipboard:list', () => ctx.clipboardItems.map((item) => ({ ...item })))
   handle('clipboard:retry', (id: string) => {
     const item = ctx.clipboardItems.find((entry) => entry.id === id)
     if (item && item.status !== 'fetching') prepareClipboardItem(ctx, item.url, id)
   })
   handle('clipboard:remove', (id: string) => {
+    const removed = ctx.clipboardItems.find((item) => item.id === id)
     ctx.clipboardItems = ctx.clipboardItems.filter((item) => item.id !== id)
     publishClipboard(ctx)
+    if (removed) ctx.forgetClipboardUrl?.(removed.url)
   })
 
   handle('tasks:start', async (ids: string[]) => {
@@ -870,7 +989,7 @@ export function registerIpc(ctx: AppContext): void {
       // Preserve the original destination when explicitly locked or grouped.
       // placeTask appends groupFolder, which task.dir already contains.
       dir: task.dirLocked || task.groupFolder
-        ? (task.groupFolder ? dirname(task.dir) : task.dir)
+        ? stripGroupFolder(task.dir, task.groupFolder)
         : undefined,
       thumbnailUrl: task.thumbnailUrl,
       categoryId: task.categoryId ?? undefined,

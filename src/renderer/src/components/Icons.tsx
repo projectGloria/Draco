@@ -380,3 +380,30 @@ export function StopCircleIcon(props: GlyphProps): React.ReactElement {
     </Svg>
   )
 }
+
+export function InstagramIcon(props: GlyphProps): React.ReactElement {
+  return (
+    <Svg {...props}>
+      <rect x="3" y="3" width="18" height="18" rx="5" />
+      <circle cx="12" cy="12" r="4" />
+      <circle cx="17.3" cy="6.7" r="0.8" fill="currentColor" stroke="none" />
+    </Svg>
+  )
+}
+
+export function YouTubeIcon(props: GlyphProps): React.ReactElement {
+  return (
+    <Svg {...props}>
+      <rect x="2.5" y="5" width="19" height="14" rx="4" />
+      <path d="M10.2 9.2 L15.6 12 L10.2 14.8 Z" fill="currentColor" stroke="none" />
+    </Svg>
+  )
+}
+
+export function XIcon({ className }: GlyphProps): React.ReactElement {
+  return (
+    <svg viewBox="0 0 24 24" className={className ?? 'w-4 h-4'} fill="currentColor" aria-hidden="true">
+      <path d="M18.244 2.25h3.308l-7.227 8.26 8.502 11.24H16.17l-5.214-6.817L4.99 21.75H1.68l7.73-8.835L1.254 2.25H8.08l4.713 6.231zm-1.161 17.52h1.833L7.084 4.126H5.117z" />
+    </svg>
+  )
+}

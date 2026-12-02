@@ -1165,9 +1165,9 @@ function CookiesTab({
       <div>
         <label className="label">Borrow cookies from</label>
         <p className="text-[11px] text-faint leading-relaxed mb-2.5">
-          Pick the browser you watch YouTube in. Draco checks its cookies and compares the
+          Pick the browser you use for YouTube and Instagram. Draco checks its cookies and compares the
           downloadable qualities with a public lookup. YouTube can limit yt-dlp to 360p even
-          when your browser is signed in.
+          when your browser is signed in, and Instagram requires a signed-in browser session.
         </p>
 
         <div className="grid grid-cols-4 gap-2">

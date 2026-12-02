@@ -1,5 +1,5 @@
 import { useFileIcon, useSiteIcon } from '../lib/icons'
-import { DownloadIcon } from './Icons'
+import { DownloadIcon, InstagramIcon } from './Icons'
 
 /**
  * The icon a file is shown with.
@@ -41,6 +41,15 @@ export default function FileIcon({
  * YouTube on it. Falling back to the video glyph keeps the layout identical when
  * a site serves no icon.
  */
+function isInstagramHost(url: string | null | undefined): boolean {
+  if (!url) return false
+  try {
+    return /(^|\.)instagram\.com$/i.test(new URL(url).hostname)
+  } catch {
+    return false
+  }
+}
+
 export function SiteIcon({
   url,
   className = 'w-4 h-4'
@@ -48,8 +57,10 @@ export function SiteIcon({
   url: string | null | undefined
   className?: string
 }): React.ReactElement {
-  const icon = useSiteIcon(url)
+  const instagram = isInstagramHost(url)
+  const icon = useSiteIcon(instagram ? null : url)
 
+  if (instagram) return <InstagramIcon className={className} />
   if (!icon) return <DownloadIcon className={className} />
   return <img src={icon} alt="" draggable={false} className={className + ' object-contain'} />
 }

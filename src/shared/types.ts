@@ -780,6 +780,10 @@ export interface PageFormat {
 }
 
 export interface MediaVariant {
+  filename?: string
+  thumbnailUrl?: string
+  /** Video/audio duration in seconds, when known (e.g. YouTube channel entries). */
+  duration?: number | null
   /**
    * The variant playlist URL, or the media URL itself for progressive files.
    *
@@ -825,6 +829,8 @@ export type YouTubePrimeState =
   | { state: 'failed'; tookMs: number; error: string }
 
 export interface YouTubeResolution {
+  profileFolder?: string
+  warning?: string
   id: string
   title: string
   variants: MediaVariant[]
@@ -835,10 +841,41 @@ export interface YouTubeResolution {
   uploadDate?: string | null
 }
 
+export interface InstagramProfilePreview {
+  username: string
+  displayName: string
+  avatarUrl: string | null
+  url: string
+  platform?: 'instagram' | 'x' | 'youtube'
+  /** For YouTube watch+list URLs: the single video link if the user only wants that one. */
+  singleVideoUrl?: string | null
+}
+
+export type ProfilePreview = InstagramProfilePreview
+
+export interface InstagramFetchProgress {
+  sessionId: string
+  status: 'fetching' | 'done' | 'stopped' | 'error'
+  /** Distinct posts or videos fetched so far. */
+  postCount: number
+  /** Total downloadable files discovered so far (carousels can have multiple files per post). */
+  itemCount: number
+  /** Active post/video limit, or null for unlimited. */
+  limit: number | null
+  /** Newly discovered variants since the previous progress event. */
+  added: MediaVariant[]
+  /** Updated profile metadata if refined during fetch. */
+  profile?: ProfilePreview
+  warning?: string
+  error?: string
+}
+
+export type ProfileFetchProgress = InstagramFetchProgress
+
 export interface ClipboardItem {
   id: string
   url: string
-  kind: 'file' | 'torrent' | 'youtube' | 'media' | 'playlist'
+  kind: 'file' | 'torrent' | 'youtube' | 'media' | 'playlist' | 'instagram-profile'
   status: 'fetching' | 'ready' | 'error'
   createdAt: number
   updatedAt: number
@@ -849,6 +886,7 @@ export interface ClipboardItem {
   probe?: ProbeResult
   youtube?: YouTubeResolution
   media?: YouTubeResolution
+  instagramProfile?: InstagramProfilePreview
   /**
    * What a playlist or channel link turned out to contain. Kept instead of a
    * `youtube` resolution, which cannot describe one: resolving a listing as a
@@ -998,6 +1036,9 @@ export interface RendererApi {
     dir?: string
   }): Promise<{ accepted: number; groupId: string }>
   resolveMediaPage(url: string, headers?: RequestHeaders): Promise<YouTubeResolution>
+  startProfileStream(url: string, limit: number | null): Promise<{ sessionId: string; profile: ProfilePreview }>
+  stopProfileStream(sessionId: string): Promise<void>
+  onProfileProgress(cb: (progress: ProfileFetchProgress) => void): () => void
   listClipboardItems(): Promise<ClipboardItem[]>
   retryClipboardItem(id: string): Promise<void>
   removeClipboardItem(id: string): Promise<void>

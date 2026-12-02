@@ -1,18 +1,19 @@
 import { chmod, mkdir, rm, stat, writeFile } from 'node:fs/promises'
 import { dirname } from 'node:path'
-import { spawn } from 'node:child_process'
+import { spawn, type ChildProcess } from 'node:child_process'
+import { createInterface } from 'node:readline'
 import { killTree } from './proc.ts'
 import { createHash, randomUUID } from 'node:crypto'
 import { getPaths } from './bootstrap/paths.ts'
 import { fetchGuarded } from './fetch-guard.ts'
 import { readResponseText } from './response-limit.ts'
 import { cookieArgs, explainCookieFailure } from './ytdlp-cookies.ts'
-import { MAX_PLAYLIST_ENTRIES, parseFlatPlaylist, type PlaylistListing } from './youtube-playlist.ts'
+import { MAX_PLAYLIST_ENTRIES, parseFlatPlaylist, singleVideoUrl, type PlaylistListing } from './youtube-playlist.ts'
 import { logger } from './log.ts'
 import { parseYtDlpVersion } from './tools-version.ts'
 import { verifyYtDlpDigest } from './ytdlp-digest.ts'
 import { replaceVerifiedExecutable } from './hls/replace-executable.ts'
-import type { MediaVariant, PageFormat, RequestHeaders, Settings, YouTubeResolution } from '../shared/types.ts'
+import type { MediaVariant, PageFormat, ProfileFetchProgress, ProfilePreview, RequestHeaders, Settings, YouTubeResolution } from '../shared/types.ts'
 import {
   buildVariants,
   buildAudioVariants,
@@ -31,11 +32,13 @@ import { isSupportedYouTubeUrl } from './youtube-url.ts'
 import { electronNodeRuntimeArgs, electronNodeRuntimeEnv } from './youtube-runtime.ts'
 import { describeQualityShortfall, normalizeYtDlpError } from './youtube-error.ts'
 import { isSunoUrl } from './media-url.ts'
+import { instagramLink } from '../shared/instagram-link.ts'
+import { resolveInstagram, type InstagramStreamHandle } from './instagram.ts'
 import { resolveSuno } from './suno.ts'
 import { isKhinsiderUrl, resolveKhinsider } from './khinsider.ts'
 import { resolveHtmlPageMedia } from './page-media.ts'
-import { isXPage, xPostUrl } from '../shared/x-post.ts'
-import { resolveTwitterPost } from './twitter.ts'
+import { isXPage, xPostUrl, xProfileUrl } from '../shared/x-post.ts'
+import { resolveTwitterPost, resolveTwitterProfile } from './twitter.ts'
 import { loadYouTubeSessions, type YtDlpInfo } from './youtube-sessions.ts'
 
 const log = logger('youtube')
@@ -197,10 +200,329 @@ export async function resolvePlaylist(pageUrl: string): Promise<PlaylistListing>
   return listing
 }
 
+function defaultYouTubeUsername(pageUrl: string): string {
+  try {
+    const parsed = new URL(pageUrl)
+    const handleMatch = /^\/@([^/?#]+)/.exec(parsed.pathname)
+    if (handleMatch?.[1]) return decodeURIComponent(handleMatch[1])
+    const channelMatch = /^\/(?:channel|c|user)\/([^/?#]+)/i.exec(parsed.pathname)
+    if (channelMatch?.[1]) return decodeURIComponent(channelMatch[1])
+    const list = parsed.searchParams.get('list')
+    if (list) return list
+  } catch {
+    // Fallback below.
+  }
+  return 'youtube'
+}
+
+function isAllowedYouTubeAvatar(rawUrl: string): string | null {
+  try {
+    const url = new URL(rawUrl)
+    if (url.protocol !== 'https:') return null
+    if (/(^|\.)(ytimg\.com|ggpht\.com|googleusercontent\.com)$/i.test(url.hostname)) {
+      return url.href
+    }
+    return null
+  } catch {
+    return null
+  }
+}
+
+function extractOgMeta(html: string, property: string): string | null {
+  const escaped = property.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  const a = new RegExp(`<meta[^>]+property=["']${escaped}["'][^>]+content=["']([^"']+)["']`, 'i').exec(html)
+  if (a?.[1]) return a[1].replace(/&amp;/gi, '&').replace(/&quot;/gi, '"').replace(/&#39;/gi, "'").trim()
+  const b = new RegExp(`<meta[^>]+content=["']([^"']+)["'][^>]+property=["']${escaped}["']`, 'i').exec(html)
+  if (b?.[1]) return b[1].replace(/&amp;/gi, '&').replace(/&quot;/gi, '"').replace(/&#39;/gi, "'").trim()
+  return null
+}
+
+/**
+ * Fetches lightweight channel/playlist title and avatar metadata so the
+ * unified profile dialog can display the header immediately while videos stream.
+ */
+export async function resolveYouTubeChannelPreview(pageUrl: string): Promise<ProfilePreview> {
+  const username = defaultYouTubeUsername(pageUrl)
+  const preview: ProfilePreview = {
+    username,
+    displayName: username,
+    avatarUrl: null,
+    url: pageUrl,
+    platform: 'youtube',
+    singleVideoUrl: singleVideoUrl(pageUrl)
+  }
+
+  try {
+    const res = await fetchGuarded(pageUrl, {
+      requireHttps: true,
+      allowPrivate: false,
+      signal: AbortSignal.timeout(6_000),
+      headers: {
+        'user-agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36'
+      }
+    })
+    if (res.ok) {
+      const html = await readResponseText(res, 1024 * 1024)
+      const ogTitle = extractOgMeta(html, 'og:title')
+      const ogImage = extractOgMeta(html, 'og:image')
+      if (ogTitle && !/^youtube$/i.test(ogTitle)) {
+        preview.displayName = ogTitle.replace(/\s*-\s*YouTube$/i, '').trim() || username
+      }
+      if (ogImage) {
+        preview.avatarUrl = isAllowedYouTubeAvatar(ogImage)
+      }
+    } else {
+      await res.body?.cancel().catch(() => {})
+    }
+  } catch (err) {
+    log.warn(`YouTube channel HTML preview failed for ${pageUrl}: ${String(err)}`)
+  }
+
+  return preview
+}
+
+function bestFlatThumbnail(entry: Record<string, unknown>, id: string | null): string | undefined {
+  const thumbs = Array.isArray(entry.thumbnails) ? entry.thumbnails : []
+  let bestUrl: string | undefined
+  let bestScore = -1
+  for (const item of thumbs) {
+    if (!item || typeof item !== 'object') continue
+    const rec = item as { url?: unknown; width?: unknown; height?: unknown }
+    if (typeof rec.url !== 'string') continue
+    const safe = safeHttpsThumbnail(rec.url)
+    if (!safe) continue
+    const score = (typeof rec.width === 'number' ? rec.width : 0) * (typeof rec.height === 'number' ? rec.height : 0)
+    // Prefer medium-high thumbnails (~480-720px) over tiny 120px or huge 4k ones
+    if (bestUrl === undefined || (score > bestScore && score <= 1280 * 720)) {
+      bestUrl = safe
+      bestScore = score
+    }
+  }
+  if (bestUrl) return bestUrl
+  if (typeof entry.thumbnail === 'string') {
+    const safe = safeHttpsThumbnail(entry.thumbnail)
+    if (safe) return safe
+  }
+  if (id && /^[A-Za-z0-9_-]{11}$/.test(id)) {
+    return `https://i.ytimg.com/vi/${id}/hqdefault.jpg`
+  }
+  return undefined
+}
+
+/**
+ * Streams videos from a YouTube channel or playlist one by one using
+ * `yt-dlp --flat-playlist --dump-json`, enforcing an optional video limit.
+ */
+export function streamYouTubeChannel(
+  pageUrl: string,
+  initialProfile: ProfilePreview,
+  options: {
+    limit: number | null
+    onProgress(event: Omit<ProfileFetchProgress, 'sessionId'>): void
+  }
+): InstagramStreamHandle {
+  const limit = options.limit !== null && Number.isFinite(options.limit) && options.limit > 0
+    ? Math.floor(options.limit)
+    : null
+  let child: ChildProcess | null = null
+  let stopped = false
+
+  const stop = (): void => {
+    stopped = true
+    if (child) killTree(child)
+  }
+
+  const done = (async () => {
+    let executable: string
+    try {
+      executable = await ensureYtDlp()
+    } catch (error) {
+      options.onProgress({
+        status: 'error',
+        postCount: 0,
+        itemCount: 0,
+        limit,
+        added: [],
+        error: error instanceof Error ? error.message : String(error)
+      })
+      return
+    }
+    if (stopped) {
+      options.onProgress({ status: 'stopped', postCount: 0, itemCount: 0, limit, added: [] })
+      return
+    }
+
+    const cookieBrowser = cookieBrowserSource()
+    const args = [
+      '--flat-playlist',
+      '--dump-json',
+      '--skip-download',
+      '--no-warnings',
+      '--no-progress',
+      ...(limit !== null ? ['--playlist-end', String(limit)] : []),
+      ...cookieArgs(cookieBrowser),
+      ...electronNodeRuntimeArgs(),
+      pageUrl
+    ]
+
+    await new Promise<void>((resolve) => {
+      const proc = spawn(executable, args, {
+        shell: false,
+        windowsHide: true,
+        stdio: ['ignore', 'pipe', 'pipe'],
+        env: { ...electronNodeRuntimeEnv(), PYTHONIOENCODING: 'utf-8', PYTHONUNBUFFERED: '1' }
+      })
+      child = proc
+
+      const seenUrls = new Set<string>()
+      let pending: MediaVariant[] = []
+      let profileUpdated = false
+      let limitReached = false
+      let diagnostic = ''
+
+      const emit = (
+        status: ProfileFetchProgress['status'],
+        extra?: { profile?: ProfilePreview; warning?: string; error?: string }
+      ): void => {
+        const batch = pending
+        pending = []
+        options.onProgress({
+          status,
+          postCount: seenUrls.size,
+          itemCount: seenUrls.size,
+          limit,
+          added: batch,
+          ...extra
+        })
+      }
+
+      const idleTimer = setTimeout(() => killTree(proc), PLAYLIST_LOOKUP_TIMEOUT_MS)
+      const flushTimer = setInterval(() => {
+        if (pending.length > 0) emit('fetching')
+      }, 200)
+
+      const lines = createInterface({ input: proc.stdout, crlfDelay: Infinity })
+      lines.on('line', (line) => {
+        if (stopped || limitReached || !line.trim()) return
+        idleTimer.refresh()
+        let entry: Record<string, unknown>
+        try {
+          entry = JSON.parse(line) as Record<string, unknown>
+        } catch {
+          return
+        }
+        if (!entry || typeof entry !== 'object') return
+
+        const rawId = typeof entry.id === 'string' && entry.id.trim() ? entry.id.trim() : null
+        const rawUrl = typeof entry.webpage_url === 'string' && /^https?:\/\//i.test(entry.webpage_url)
+          ? entry.webpage_url
+          : typeof entry.url === 'string' && /^https?:\/\//i.test(entry.url)
+            ? entry.url
+            : rawId && /^[A-Za-z0-9_-]{11}$/.test(rawId)
+              ? `https://www.youtube.com/watch?v=${rawId}`
+              : null
+        if (!rawUrl || seenUrls.has(rawUrl)) return
+
+        if (limit !== null && seenUrls.size >= limit) {
+          limitReached = true
+          killTree(proc)
+          return
+        }
+
+        if (!profileUpdated) {
+          const title =
+            (typeof entry.playlist_title === 'string' && entry.playlist_title.trim()) ||
+            (typeof entry.channel === 'string' && entry.channel.trim()) ||
+            (typeof entry.uploader === 'string' && entry.uploader.trim()) ||
+            null
+          const handle =
+            (typeof entry.uploader_id === 'string' && entry.uploader_id.replace(/^@/, '').trim()) ||
+            (typeof entry.playlist_uploader_id === 'string' && entry.playlist_uploader_id.replace(/^@/, '').trim()) ||
+            initialProfile.username
+          if (title && title !== initialProfile.displayName) {
+            profileUpdated = true
+            emit('fetching', {
+              profile: {
+                ...initialProfile,
+                username: handle || initialProfile.username,
+                displayName: title
+              }
+            })
+          }
+        }
+
+        seenUrls.add(rawUrl)
+        const title = (typeof entry.title === 'string' && entry.title.trim()) || rawId || 'Video'
+        const duration = typeof entry.duration === 'number' && Number.isFinite(entry.duration)
+          ? Math.round(entry.duration)
+          : null
+        const thumbnailUrl = bestFlatThumbnail(entry, rawId)
+        pending.push({
+          url: rawUrl,
+          label: title,
+          filename: title,
+          container: 'mp4',
+          ...(thumbnailUrl ? { thumbnailUrl } : {}),
+          duration,
+          estimatedSize: null,
+          height: null,
+          bandwidth: null,
+          codecs: null
+        })
+
+        if (pending.length >= 8) emit('fetching')
+      })
+
+      proc.stderr.on('data', (chunk: Buffer) => {
+        idleTimer.refresh()
+        diagnostic = (diagnostic + chunk.toString('utf8')).slice(-8192)
+      })
+
+      proc.once('error', (error) => {
+        clearTimeout(idleTimer)
+        clearInterval(flushTimer)
+        lines.close()
+        emit('error', { error: error.message })
+        resolve()
+      })
+
+      proc.once('close', (code) => {
+        clearTimeout(idleTimer)
+        clearInterval(flushTimer)
+        lines.close()
+        child = null
+        if (stopped) {
+          emit('stopped')
+          resolve()
+          return
+        }
+        if (limitReached) {
+          emit('done')
+          resolve()
+          return
+        }
+        if (seenUrls.size === 0) {
+          const cookieProblem = explainCookieFailure(diagnostic, cookieBrowser)
+          const detail = lastUsefulLine(diagnostic) || `yt-dlp exited with ${code}`
+          emit('error', { error: cookieProblem ?? normalizeYtDlpError(detail, pageUrl) })
+          resolve()
+          return
+        }
+        emit('done')
+        resolve()
+      })
+    })
+  })()
+
+  return { stop, done }
+}
+
 export async function resolveMediaPage(
   pageUrl: string,
   headers: RequestHeaders | undefined
 ): Promise<YouTubeResolution> {
+  const instagram = instagramLink(pageUrl)
+  if (instagram) return resolveInstagram(instagram, cookieBrowserSource())
   if (isSunoUrl(pageUrl)) return resolveSuno(pageUrl, headers)
   // khinsider publishes each track in several formats behind its own page, so
   // neither the extractor nor the generic HTML pass can see past the album
@@ -209,7 +531,11 @@ export async function resolveMediaPage(
   if (isXPage(pageUrl)) {
     const postUrl = xPostUrl(pageUrl)
     if (!postUrl) {
-      throw new Error('Open a specific X post, or click Draco on the video in your X feed. The feed contains media from many posts.')
+      const profile = xProfileUrl(pageUrl)
+      if (profile) {
+        return resolveTwitterProfile(profile, cookieBrowserSource())
+      }
+      throw new Error('Open a specific Twitter post or profile, or click Draco on the video in your feed.')
     }
     // Resolving via the Twitter syndication endpoint directly discovers full-resolution
     // photos, galleries, animated GIFs, and videos without yt-dlp dependency.

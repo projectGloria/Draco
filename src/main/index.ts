@@ -434,7 +434,14 @@ async function main(): Promise<void> {
     clipboardItems: [],
     lastHandoffAt: null,
     quit,
-    setClipboardWatch: updateClipboardWatcher
+    setClipboardWatch: updateClipboardWatcher,
+    forgetClipboardUrl: (url) => clipboardWatcher?.forgetUrl(url, (raw) => {
+      try {
+        return validateUrl(raw)
+      } catch {
+        return null
+      }
+    })
   }
 
   registerIpc(ctx)

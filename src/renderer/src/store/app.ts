@@ -14,6 +14,7 @@ import type {
   TaskProgress
 } from '@shared/types'
 import { pruneHistory, recordSpeed } from '../lib/history'
+import { taskPlatform } from '@shared/platform'
 import { reportError } from './toasts'
 
 /**
@@ -497,6 +498,7 @@ export function filterTasks(
     if (sidebar === 'unfinished' && task.status === 'done') return false
     if (sidebar === 'finished' && task.status !== 'done') return false
     if (sidebar.startsWith('cat:') && task.categoryId !== sidebar.slice(4)) return false
+    if (sidebar.startsWith('platform:') && taskPlatform(task) !== sidebar.slice(9)) return false
     if (sidebar.startsWith('queue:') && task.queueId !== sidebar.slice(6)) return false
 
     return true

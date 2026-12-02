@@ -1,8 +1,17 @@
-import type { MediaVariant, RequestHeaders, YouTubeResolution } from '../shared/types.ts'
-import { xStatusId } from '../shared/x-post.ts'
+import { spawn, type ChildProcess } from 'node:child_process'
+import { randomUUID } from 'node:crypto'
+import { open, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { createInterface } from 'node:readline'
+import type { MediaVariant, ProfileFetchProgress, ProfilePreview, RequestHeaders, YouTubeResolution } from '../shared/types.ts'
+import { xStatusId, type XProfileLink } from '../shared/x-post.ts'
+import { ensureGalleryDl, type InstagramStreamHandle } from './instagram.ts'
 import { logger } from './log.ts'
 import { fetchGuarded } from './fetch-guard.ts'
+import { killTree } from './proc.ts'
 import { readResponseText } from './response-limit.ts'
+import { explainCookieFailure, isCookieBrowser, type CookieSource } from './ytdlp-cookies.ts'
 
 const log = logger('twitter')
 
@@ -239,4 +248,358 @@ export async function resolveTwitterPost(
   } finally {
     clearTimeout(timer)
   }
+}
+
+const MAX_PROFILE_ITEMS = 100
+const TWITTER_MEDIA_HOST = /(?:^|\.)(?:pbs\.twimg\.com|video\.twimg\.com|ton\.twimg\.com)$/i
+
+function isAllowedTwitterMediaUrl(rawUrl: string): URL | null {
+  let url: URL
+  try { url = new URL(rawUrl) } catch { return null }
+  if (url.protocol !== 'https:' || url.username || url.password || url.port || !TWITTER_MEDIA_HOST.test(url.hostname)) {
+    return null
+  }
+  return url
+}
+
+/**
+ * Resolves recent media from a Twitter/X profile via `gallery-dl`.
+ * Capped to the newest 100 items so the Save As dialog stays responsive.
+ */
+export async function resolveTwitterProfile(
+  profile: XProfileLink,
+  browser: CookieSource
+): Promise<YouTubeResolution> {
+  const exe = await ensureGalleryDl()
+  const args = [
+    '--no-download',
+    '--no-part',
+    '--range', `1-${MAX_PROFILE_ITEMS}`,
+    '--print', '{tweet_id}\t{num}\t{extension}\t{_url}\t{user[name]}\t{user[profile_image]}',
+    ...(isCookieBrowser(browser) ? ['--cookies-from-browser', browser] : []),
+    '--',
+    profile.url
+  ]
+
+  const child = spawn(exe, args, { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] })
+  const variants: MediaVariant[] = []
+  const seen = new Set<string>()
+  let displayName: string | null = null
+  let profileImage: string | null = null
+  let stderr = ''
+  let timedOut = false
+
+  child.stderr.on('data', (chunk: Buffer) => {
+    if (stderr.length < 16_384) stderr += chunk.toString('utf8')
+  })
+
+  const timer = setTimeout(() => {
+    timedOut = true
+    killTree(child)
+  }, 60_000)
+
+  const lines = createInterface({ input: child.stdout })
+  lines.on('line', (line) => {
+    const parts = line.split('\t')
+    if (parts.length < 4) return
+    const [tweetId, num, rawExt, rawUrl, rawName, rawAvatar] = parts
+    const mediaUrl = isAllowedTwitterMediaUrl(rawUrl?.trim() ?? '')
+    if (!mediaUrl || seen.has(mediaUrl.href)) return
+    seen.add(mediaUrl.href)
+
+    if (!displayName && rawName && rawName !== 'None') displayName = rawName.trim()
+    if (!profileImage && rawAvatar && rawAvatar !== 'None') {
+      profileImage = isAllowedTwitterMediaUrl(rawAvatar.trim())?.href ?? null
+    }
+
+    const ext = (rawExt?.trim().toLowerCase() || 'jpg').replace(/[^a-z0-9]/g, '') || 'jpg'
+    const isVideo = ['mp4', 'webm', 'mov', 'm4v', 'mkv'].includes(ext)
+    const safeId = (tweetId?.trim() || String(variants.length + 1)).replace(/[^a-zA-Z0-9_-]/g, '')
+    const suffix = num && num !== 'None' && num !== '1' ? `_${num.replace(/[^0-9]/g, '')}` : ''
+    variants.push({
+      label: `${isVideo ? 'Video' : 'Photo'} · ${ext.toUpperCase()}`,
+      container: ext,
+      url: mediaUrl.href,
+      thumbnailUrl: isVideo ? (profileImage ?? undefined) : mediaUrl.href,
+      audioUrl: null,
+      height: null,
+      bandwidth: null,
+      codecs: '',
+      estimatedSize: null,
+      filename: `twitter_${profile.username}_${safeId}${suffix}.${ext}`
+    })
+  })
+
+  try {
+    const code = await new Promise<number | null>((resolve, reject) => {
+      child.once('error', reject)
+      child.once('close', resolve)
+    })
+
+    if (variants.length > 0) {
+      return {
+        id: `twitter:${profile.username}`,
+        title: displayName ? `${displayName} (@${profile.username})` : `@${profile.username}`,
+        profileFolder: `Twitter/${profile.username}`,
+        thumbnailUrl: profileImage,
+        variants
+      }
+    }
+
+    if (timedOut) {
+      throw new Error(`Twitter lookup timed out for @${profile.username}.`)
+    }
+    const cookieHint = isCookieBrowser(browser) ? explainCookieFailure(stderr, browser) : null
+    if (cookieHint) throw new Error(cookieHint)
+    if (!isCookieBrowser(browser)) {
+      throw new Error(
+        `Twitter requires a signed-in browser session to fetch @${profile.username}. Select your logged-in browser in Options → Cookies.`
+      )
+    }
+    const detail = stderr.trim().split(/\r?\n/).filter(Boolean).pop()
+    log.warn(`gallery-dl returned no media for @${profile.username} (exit ${code}): ${detail ?? 'empty output'}`)
+    throw new Error(
+      `No downloadable media found for @${profile.username}. Make sure the account exists and your selected browser in Options → Cookies is signed into Twitter/X.`
+    )
+  } finally {
+    clearTimeout(timer)
+    lines.close()
+  }
+}
+
+/**
+ * Streams media assets from a Twitter/X profile incrementally as `gallery-dl`
+ * discovers them, enforcing an optional post limit and supporting early stop.
+ */
+export function streamTwitterProfile(
+  profile: XProfileLink,
+  browser: CookieSource,
+  options: {
+    limit: number | null
+    onProgress(event: Omit<ProfileFetchProgress, 'sessionId'>): void
+  }
+): InstagramStreamHandle {
+  const limit = options.limit !== null && Number.isFinite(options.limit) && options.limit > 0
+    ? Math.floor(options.limit)
+    : null
+  let child: ChildProcess | null = null
+  let stopped = false
+
+  const stop = (): void => {
+    stopped = true
+    if (child) killTree(child)
+  }
+
+  const done = (async () => {
+    let executable: string
+    try {
+      executable = await ensureGalleryDl()
+    } catch (error) {
+      options.onProgress({
+        status: 'error',
+        postCount: 0,
+        itemCount: 0,
+        limit,
+        added: [],
+        error: error instanceof Error ? error.message : String(error)
+      })
+      return
+    }
+    if (stopped) {
+      options.onProgress({ status: 'stopped', postCount: 0, itemCount: 0, limit, added: [] })
+      return
+    }
+
+    const outFile = join(tmpdir(), `draco-x-${randomUUID()}.tsv`)
+    try {
+      await new Promise<void>((resolve) => {
+        const args = [
+          '--config-ignore', '--no-colors', '--retries', '1', '--http-timeout', '30',
+          '--no-download', '--no-part',
+          ...(isCookieBrowser(browser) ? ['--cookies-from-browser', browser] : []),
+          '--print-to-file', '{tweet_id}\t{num}\t{extension}\t{_url}\t{user[name]}\t{user[profile_image]}', outFile,
+          '--', profile.url
+        ]
+        const proc = spawn(executable, args, {
+          windowsHide: true,
+          stdio: ['ignore', 'ignore', 'pipe'],
+          env: { ...process.env, PYTHONIOENCODING: 'utf-8', PYTHONUNBUFFERED: '1' }
+        })
+        child = proc
+
+        const seenPosts = new Set<string>()
+        const seenUrls = new Set<string>()
+        let pending: MediaVariant[] = []
+        let displayName: string | null = null
+        let profileImage: string | null = null
+        let profileSent = false
+        let limitReached = false
+        let diagnostic = ''
+        let readOffset = 0
+        let remainder = ''
+        let reading = false
+
+        const buildProfile = (): ProfilePreview | undefined => {
+          if (!displayName && !profileImage) return undefined
+          return {
+            username: profile.username,
+            displayName: displayName || profile.username,
+            avatarUrl: profileImage,
+            url: `https://x.com/${profile.username}`,
+            platform: 'x'
+          }
+        }
+
+        const emit = (status: ProfileFetchProgress['status'], extra?: { warning?: string; error?: string }): void => {
+          const batch = pending
+          pending = []
+          const nextProfile = !profileSent ? buildProfile() : undefined
+          if (nextProfile) profileSent = true
+          options.onProgress({
+            status,
+            postCount: seenPosts.size,
+            itemCount: seenUrls.size,
+            limit,
+            added: batch,
+            ...(nextProfile ? { profile: nextProfile } : {}),
+            ...extra
+          })
+        }
+
+        const consumeLine = (line: string): void => {
+          if (stopped || limitReached || !line.trim()) return
+          const parts = line.split('\t')
+          if (parts.length < 4) return
+          const [tweetId, num, rawExt, rawUrl, rawName, rawAvatar] = parts
+          const mediaUrl = isAllowedTwitterMediaUrl(rawUrl?.trim() ?? '')
+          if (!mediaUrl || seenUrls.has(mediaUrl.href)) return
+
+          const postKey = tweetId?.trim() || mediaUrl.href
+          if (limit !== null && !seenPosts.has(postKey) && seenPosts.size >= limit) {
+            limitReached = true
+            killTree(proc)
+            return
+          }
+
+          if (!displayName && rawName && rawName !== 'None') displayName = rawName.trim()
+          if (!profileImage && rawAvatar && rawAvatar !== 'None') {
+            profileImage = isAllowedTwitterMediaUrl(rawAvatar.trim())?.href ?? null
+          }
+
+          seenPosts.add(postKey)
+          seenUrls.add(mediaUrl.href)
+
+          const ext = (rawExt?.trim().toLowerCase() || 'jpg').replace(/[^a-z0-9]/g, '') || 'jpg'
+          const isVideo = ['mp4', 'webm', 'mov', 'm4v', 'mkv'].includes(ext)
+          const safeId = (tweetId?.trim() || String(seenUrls.size)).replace(/[^a-zA-Z0-9_-]/g, '')
+          const suffix = num && num !== 'None' && num !== '1' ? `_${num.replace(/[^0-9]/g, '')}` : ''
+          pending.push({
+            label: `${isVideo ? 'Video' : 'Photo'} · ${ext.toUpperCase()}`,
+            container: ext,
+            url: mediaUrl.href,
+            thumbnailUrl: isVideo ? (profileImage ?? undefined) : mediaUrl.href,
+            audioUrl: null,
+            height: null,
+            bandwidth: null,
+            codecs: '',
+            estimatedSize: null,
+            filename: `twitter_${profile.username}_${safeId}${suffix}.${ext}`
+          })
+        }
+
+        const drainFile = async (finalRead: boolean): Promise<void> => {
+          if (reading && !finalRead) return
+          reading = true
+          try {
+            let fh: Awaited<ReturnType<typeof open>> | null = null
+            try {
+              fh = await open(outFile, 'r')
+              const info = await fh.stat()
+              if (info.size > readOffset) {
+                const length = info.size - readOffset
+                const buf = Buffer.alloc(length)
+                const { bytesRead } = await fh.read(buf, 0, length, readOffset)
+                readOffset += bytesRead
+                if (bytesRead > 0) {
+                  idleTimer.refresh()
+                  const text = remainder + buf.subarray(0, bytesRead).toString('utf8')
+                  const lines = text.split(/\r?\n/)
+                  remainder = finalRead ? '' : (lines.pop() ?? '')
+                  for (const line of lines) consumeLine(line)
+                }
+              } else if (finalRead && remainder.trim()) {
+                consumeLine(remainder)
+                remainder = ''
+              }
+            } catch (err) {
+              if ((err as NodeJS.ErrnoException).code !== 'ENOENT') {
+                log.warn(`failed reading twitter stream file: ${String(err)}`)
+              }
+            } finally {
+              await fh?.close()
+            }
+            if (!finalRead && pending.length > 0) {
+              emit('fetching')
+            }
+          } finally {
+            reading = false
+          }
+        }
+
+        const idleTimer = setTimeout(() => killTree(proc), 180_000)
+        const pollTimer = setInterval(() => {
+          void drainFile(false)
+        }, 200)
+
+        proc.stderr.on('data', (chunk: Buffer) => {
+          idleTimer.refresh()
+          diagnostic = (diagnostic + chunk.toString()).slice(-4096)
+        })
+
+        proc.once('error', (error) => {
+          clearTimeout(idleTimer)
+          clearInterval(pollTimer)
+          emit('error', { error: error.message })
+          resolve()
+        })
+
+        proc.once('close', (code) => {
+          clearTimeout(idleTimer)
+          clearInterval(pollTimer)
+          child = null
+          void drainFile(true).finally(() => {
+            if (stopped) {
+              emit('stopped')
+              resolve()
+              return
+            }
+            if (limitReached) {
+              emit('done')
+              resolve()
+              return
+            }
+            if (code !== 0 && diagnostic.trim()) {
+              log.warn(`gallery-dl exited with ${code} for @${profile.username}: ${diagnostic.trim().slice(-600)}`)
+            }
+            if (seenUrls.size === 0) {
+              const cookieHint = isCookieBrowser(browser) ? explainCookieFailure(diagnostic, browser) : null
+              const errorMsg = cookieHint
+                ?? (!isCookieBrowser(browser)
+                  ? `Twitter requires a signed-in browser session to fetch @${profile.username}. Select your logged-in browser in Options → Cookies.`
+                  : `No downloadable media found for @${profile.username}. Make sure the account exists and your selected browser in Options → Cookies is signed into Twitter/X.`)
+              emit('error', { error: errorMsg })
+              resolve()
+              return
+            }
+            emit('done')
+            resolve()
+          })
+        })
+      })
+    } finally {
+      await rm(outFile, { force: true })
+    }
+  })()
+
+  return { stop, done }
 }

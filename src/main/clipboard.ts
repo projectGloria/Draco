@@ -43,6 +43,31 @@ export class ClipboardWatcher {
     this.timer = null
   }
 
+  /**
+   * Called when an item is removed or dismissed from the Clipboard inbox.
+   * Because Windows does not change `clipboard.readText()` when the user copies
+   * the exact same URL a second time, clearing the matching clipboard entry and
+   * resetting `lastSeen` allows re-copying that link to be detected immediately
+   * without re-adding the dismissed item on the next poll tick.
+   */
+  forgetUrl(url: string, normalize?: (value: string) => string | null): void {
+    const current = safeRead()
+    if (!current) {
+      if (this.lastSeen === url || (normalize && this.lastSeen && normalize(this.lastSeen) === url)) {
+        this.lastSeen = ''
+      }
+      return
+    }
+    const matches = current === url || (normalize ? normalize(current) === url : false)
+    if (!matches) return
+    try {
+      clipboard.clear()
+      this.lastSeen = ''
+    } catch {
+      // Clipboard access can fail transiently on Windows; leave lastSeen alone.
+    }
+  }
+
   private tick(): void {
     const text = safeRead()
     if (text === this.lastSeen) return

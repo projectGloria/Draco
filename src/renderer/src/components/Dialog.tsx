@@ -79,11 +79,12 @@ export default function Dialog({
 
   useEffect(() => {
     const previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null
-    // The first field, or the card itself when the dialog is read-only.
+    // The first field, or a button / the card itself when the dialog is read-only.
+    // Query form fields first so the header Close button does not steal focus.
     if (autoFocus) {
-      const focusable = card.current?.querySelector<HTMLElement>(
-        'input:not([type=hidden]), select, textarea, button'
-      )
+      const focusable =
+        card.current?.querySelector<HTMLElement>('input:not([type=hidden]), textarea, select') ??
+        card.current?.querySelector<HTMLElement>('button')
       focusable?.focus()
     } else {
       card.current?.focus()

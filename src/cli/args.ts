@@ -93,7 +93,7 @@ Network:
       --socket-timeout SECONDS Stall time before a retry (default: 30)
   -r, --limit-rate RATE        Total speed cap, e.g. 500K or 4.2M (bytes/s)
       --proxy URL              HTTP(S) proxy
-      --cookies-from-browser B Borrow cookies for yt-dlp (${COOKIE_BROWSERS.join(', ')})
+      --cookies-from-browser B Borrow cookies for Instagram and yt-dlp (${COOKIE_BROWSERS.join(', ')})
 
 Media options (handled by yt-dlp):
   -S, --format-sort ORDER      Format sorting order

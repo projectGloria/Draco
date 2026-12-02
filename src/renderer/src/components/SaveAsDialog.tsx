@@ -8,6 +8,7 @@ import Dialog, { GhostButton, PrimaryButton } from './Dialog'
 import FileIcon from './FileIcon'
 import { ChevronIcon, FolderIcon, TorrentIcon } from './Icons'
 import { buildTorrentTree, selectTorrentPaths, type TorrentTreeNode } from '@shared/torrent-tree'
+import { instagramLink } from '@shared/instagram-link'
 import { isXPage, xPostUrl } from '@shared/x-post'
 import { youtubeThumbnailUrl } from '@shared/youtube-link'
 import { useThumbnail } from '../lib/icons'
@@ -107,7 +108,8 @@ export default function SaveAsDialog({
   const playlistMode = looksLikePlaylistInput(url)
   const youtubeMode = !playlistMode && looksLikeYouTubeInput(url)
   const xPostMode = Boolean(xPostUrl(url))
-  const mediaMode = youtubeMode || isXPage(url) || detectedMedia || clipboardItem?.kind === 'media'
+  const instagram = instagramLink(url)
+  const mediaMode = Boolean(instagram) || youtubeMode || isXPage(url) || detectedMedia || clipboardItem?.kind === 'media'
   const previewUrl = mediaMode ? youtube?.thumbnailUrl ?? youtubeThumbnailUrl(url) : null
   const preview = useThumbnail(previewUrl)
   const xPostHasAssets = Boolean(
@@ -157,6 +159,9 @@ export default function SaveAsDialog({
     // this also upgrades clipboard entries saved by an older detector instead
     // of showing their stale one-image result forever.
     if (youtubeMode && preparedMedia) return
+    // Reuse a freshly prepared listing. A whole profile can take minutes to enumerate.
+    if (instagramLink(url) && preparedMedia?.variants[0]?.filename && clipboardItem &&
+        Date.now() - clipboardItem.updatedAt < 5 * 60_000) return
     if (!mediaMode && clipboardItem?.probe) return
 
     if (youtubeMode) {
@@ -265,19 +270,32 @@ export default function SaveAsDialog({
   async function add(autoStart: boolean): Promise<void> {
     if (pageAssetMode) {
       if (!youtube || selectedMediaIndices.size === 0) return
-      const groupName = pageGroupName(youtube.title, url)
-      const grouped = selectedMediaIndices.size > 1
+      const groupName = youtube.profileFolder
+        ? youtube.profileFolder.split('/').pop() || youtube.profileFolder
+        : pageGroupName(youtube.title, url)
+      const grouped = Boolean(youtube.profileFolder) || selectedMediaIndices.size > 1
       const groupId = grouped ? window.crypto.randomUUID() : undefined
+      const groupFolder = instagram
+        ? youtube.profileFolder
+          ? `Instagram/${youtube.profileFolder}`
+          : grouped
+            ? `Instagram/${groupName}`
+            : 'Instagram'
+        : youtube.profileFolder
+          ? youtube.profileFolder
+          : grouped
+            ? groupName
+            : undefined
       const inputs = youtube.variants
         .map((variant, index) => ({ variant, index }))
         .filter(({ index }) => selectedMediaIndices.has(index))
         .map(({ variant }): NewDownload => ({
           url: variant.url || url,
           sourceUrl: url,
-          thumbnailUrl: youtube.thumbnailUrl,
+          thumbnailUrl: variant.thumbnailUrl ?? youtube.thumbnailUrl,
           groupId,
           groupName: grouped ? groupName : undefined,
-          groupFolder: grouped ? groupName : undefined,
+          groupFolder,
           audioUrl: variant.audioUrl ?? null,
           audioTracks: variant.audioTracks,
           // The page told us the size; without this the row and the group total
@@ -296,7 +314,7 @@ export default function SaveAsDialog({
           dir: dir ?? undefined,
           categoryId: categoryId || null,
           queueId: queueId || null,
-          headers: headers ?? { referer: url },
+          headers: instagram ? { referer: instagram.url } : headers ?? { referer: url },
           description: description.trim(),
           autoStart,
           suppressProgressWindow: clipboardItem !== undefined
@@ -441,6 +459,7 @@ export default function SaveAsDialog({
         {mediaMode && (
           <div>
             <label className="label">{pageAssetMode ? t('pageContents') : t('quality')}</label>
+            {youtube?.warning && <p role="status" className="mb-2 text-warn">{youtube.warning}</p>}
             {probeError ? (
               <div className="rounded-lg px-3 py-2.5 text-[11.5px] leading-relaxed border border-[rgba(251,191,36,0.25)] bg-[rgba(251,191,36,0.08)] text-warn">
                 {t('noMediaFound', { error: probeError })}
@@ -787,6 +806,7 @@ function defaultSelection(variants: MediaVariant[]): Set<number> {
 }
 
 function mediaVariantName(variant: MediaVariant): string {
+  if (variant.filename) return variant.filename
   try {
     return decodeURIComponent(new URL(variant.url).pathname.split('/').filter(Boolean).pop() || '') || variant.label
   } catch {
