@@ -357,10 +357,10 @@ describe('thumbnails', () => {
     strictEqual(videoIdOf(null), null)
   })
 
-  it('builds hqdefault, which every video has, rather than maxres, which many do not', () => {
+  it('builds mqdefault, which every video has without 4:3 letterbox bars', () => {
     strictEqual(
       youtubeThumbnailUrl('https://www.youtube.com/watch?v=hKtwmkBVblM'),
-      'https://i.ytimg.com/vi/hKtwmkBVblM/hqdefault.jpg'
+      'https://i.ytimg.com/vi/hKtwmkBVblM/mqdefault.jpg'
     )
     strictEqual(youtubeThumbnailUrl('https://example.com/x'), null)
   })
@@ -369,7 +369,7 @@ describe('thumbnails', () => {
 describe('parseFlatPlaylist thumbnails', () => {
   it('derives a poster from the entry id when the listing carries none', () => {
     const listing = parseFlatPlaylist({ title: 'Raps', entries: [{ id: 'hKtwmkBVblM', title: 'One' }] })
-    strictEqual(listing.entries[0].thumbnailUrl, 'https://i.ytimg.com/vi/hKtwmkBVblM/hqdefault.jpg')
+    strictEqual(listing.entries[0].thumbnailUrl, 'https://i.ytimg.com/vi/hKtwmkBVblM/mqdefault.jpg')
   })
 
   it('prefers the largest thumbnail the listing gave, which is the last one', () => {
@@ -389,7 +389,7 @@ describe('parseFlatPlaylist thumbnails', () => {
     const listing = parseFlatPlaylist({
       entries: [{ id: 'hKtwmkBVblM', title: 'One', thumbnails: [{ url: 'http://insecure/x.jpg' }] }]
     })
-    strictEqual(listing.entries[0].thumbnailUrl, 'https://i.ytimg.com/vi/hKtwmkBVblM/hqdefault.jpg')
+    strictEqual(listing.entries[0].thumbnailUrl, 'https://i.ytimg.com/vi/hKtwmkBVblM/mqdefault.jpg')
   })
 
   it('leaves an entry with no id and no thumbnail without one', () => {

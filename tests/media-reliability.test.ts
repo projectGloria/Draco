@@ -20,6 +20,11 @@ import { closeDispatchers } from '../src/main/engine/http.ts'
 import { headersForResource } from '../src/main/fetch-guard.ts'
 import { downloadSubtitles } from '../src/main/media/subtitles.ts'
 import { mux } from '../src/main/hls/mux.ts'
+import { runSegment } from '../src/main/engine/worker.ts'
+import { serveByteSourceResponse, type ByteSource } from '../src/main/media/watch-server.ts'
+import { open } from 'node:fs/promises'
+import { shortYouTubeUrl } from '../src/shared/youtube-link.ts'
+import { displayTaskUrl } from '../src/shared/display-source.ts'
 
 const execute = promisify(execFile)
 const ffmpegPath = resolve('resources/runtime/ffmpeg.exe')
@@ -372,4 +377,187 @@ test('HLS pieces back off on 429 without spending the retry budget, and shed a c
   ok(runner.connectionCap >= 1)
 
   await rejects(runner.transfer(base + '/always-busy.ts', null, 0, sink), /Segment failed after 1 attempts: Server refused another connection \(429\)/)
+})
+
+test('HLS parser preserves #EXT-X-DISCONTINUITY on the following segment', () => {
+  const parsed = parseMediaPlaylist(
+    '#EXTM3U\n#EXTINF:2.0,\nseg0.ts\n#EXT-X-DISCONTINUITY\n#EXTINF:3.0,\nseg1.ts\n#EXT-X-ENDLIST\n',
+    'https://media.test/list.m3u8'
+  )
+  strictEqual(parsed.segments.length, 2)
+  strictEqual(parsed.segments[0].discontinuity, undefined)
+  strictEqual(parsed.segments[1].discontinuity, true)
+})
+
+test('mux remuxes a local .m3u8 HLS playlist with .part segments and discontinuity', async (t) => {
+  try { await stat(ffmpegPath) } catch { t.skip('bundled FFmpeg is unavailable'); return }
+  const work = await mkdtemp(join(tmpdir(), 'draco-hls-mux-'))
+  t.after(() => rm(work, { recursive: true, force: true }))
+
+  const part0 = join(work, 'video_000000.part')
+  const part1 = join(work, 'video_000001.part')
+  await execute(ffmpegPath, [
+    '-y', '-f', 'lavfi', '-i', 'color=c=black:s=64x64:d=1',
+    '-f', 'lavfi', '-i', 'sine=frequency=440:duration=1',
+    '-c:v', 'libx264', '-t', '1', '-f', 'mpegts', part0
+  ])
+  await execute(ffmpegPath, [
+    '-y', '-f', 'lavfi', '-i', 'color=c=blue:s=64x64:d=1',
+    '-f', 'lavfi', '-i', 'sine=frequency=880:duration=1',
+    '-c:v', 'libx264', '-t', '1', '-f', 'mpegts', part1
+  ])
+
+  const playlist = join(work, '.video.m3u8')
+  await writeFile(
+    playlist,
+    [
+      '#EXTM3U',
+      '#EXT-X-VERSION:3',
+      '#EXT-X-TARGETDURATION:1',
+      '#EXT-X-MEDIA-SEQUENCE:0',
+      '#EXT-X-PLAYLIST-TYPE:VOD',
+      '#EXTINF:1.000000,',
+      'video_000000.part',
+      '#EXT-X-DISCONTINUITY',
+      '#EXTINF:1.000000,',
+      'video_000001.part',
+      '#EXT-X-ENDLIST'
+    ].join('\n') + '\n',
+    'utf8'
+  )
+
+  const output = join(work, 'out.mp4')
+  await mux({
+    ffmpegPath,
+    inputPath: playlist,
+    inputIsHlsPlaylist: true,
+    outputPath: output,
+    signal: new AbortController().signal
+  })
+
+  const info = await stat(output)
+  ok(info.size > 0)
+  const decoded = await execute(ffmpegPath, ['-v', 'error', '-i', output, '-f', 'null', '-'])
+  strictEqual(decoded.stderr.trim(), '')
+})
+
+test('shortYouTubeUrl and displayTaskUrl format YouTube links and strip credentials', () => {
+  strictEqual(shortYouTubeUrl('https://www.youtube.com/watch?v=ls2YVciV-CM&t=12'), 'https://youtu.be/ls2YVciV-CM')
+  strictEqual(shortYouTubeUrl('https://example.com/file.zip'), null)
+  strictEqual(
+    displayTaskUrl({
+      url: 'https://rr1---sn.googlevideo.com/videoplayback?expire=999',
+      finalUrl: 'https://rr1---sn.googlevideo.com/videoplayback?expire=999',
+      sourceUrl: 'https://www.youtube.com/watch?v=ls2YVciV-CM',
+      youtube: { pageUrl: 'https://www.youtube.com/watch?v=ls2YVciV-CM', videoFormatId: '137' }
+    }),
+    'https://youtu.be/ls2YVciV-CM'
+  )
+  strictEqual(
+    displayTaskUrl({
+      url: 'https://user:secret@cdn.example.com/archive.zip?token=1',
+      finalUrl: 'https://cdn.example.com/archive.zip?token=1'
+    }),
+    'https://cdn.example.com/archive.zip?token=1'
+  )
+})
+
+test('runSegment recovers from a stalled connection and resumes from committed bytes', async (t) => {
+  const work = await mkdtemp(join(tmpdir(), 'draco-stall-retry-'))
+  t.after(() => rm(work, { recursive: true, force: true }))
+
+  const payload = Buffer.alloc(64 * 1024, 0x61)
+  let requestCount = 0
+  let stalledSocket: any = null
+  const server = createServer((request, response) => {
+    requestCount++
+    const range = request.headers.range
+    if (requestCount === 1) {
+      response.writeHead(206, {
+        'content-range': `bytes 0-${payload.length - 1}/${payload.length}`,
+        'content-length': String(payload.length),
+        etag: '"v1"'
+      })
+      response.write(payload.subarray(0, 16 * 1024))
+      stalledSocket = response.socket
+      return
+    }
+    const start = range ? Number(/^bytes=(\d+)-/.exec(range)?.[1] ?? 0) : 0
+    const slice = payload.subarray(start)
+    response.writeHead(206, {
+      'content-range': `bytes ${start}-${payload.length - 1}/${payload.length}`,
+      'content-length': String(slice.length),
+      etag: '"v1"'
+    })
+    response.end(slice)
+  })
+  await new Promise<void>((done) => server.listen(0, '127.0.0.1', done))
+  t.after(async () => {
+    stalledSocket?.destroy()
+    await closeDispatchers()
+    server.closeAllConnections()
+    await new Promise<void>((done) => server.close(() => done()))
+  })
+
+  const file = join(work, 'out.bin')
+  const fh = await open(file, 'w+')
+  t.after(() => fh.close().catch(() => {}))
+
+  const seg = { start: 0, end: payload.length - 1, position: 0, active: true }
+  await runSegment(seg, {
+    url: `http://127.0.0.1:${(server.address() as AddressInfo).port}/file.bin`,
+    headers: {},
+    fh,
+    limiter: new RateLimiter(),
+    timeoutMs: 5000,
+    retryLimit: 3,
+    exponentialBackoff: false,
+    expectedSize: payload.length,
+    expectedEtag: '"v1"',
+    useRanges: true,
+    signal: new AbortController().signal,
+    writeBufferBytes: 8 * 1024,
+    onBytes() {}
+  })
+
+  strictEqual(seg.position, payload.length)
+  ok(requestCount >= 2, 'must retry after stall timeout')
+  const written = await readFile(file)
+  deepStrictEqual(written, payload)
+})
+
+test('serveByteSourceResponse rejects far-ahead tail probes immediately on non-resumable streams', async (t) => {
+  const work = await mkdtemp(join(tmpdir(), 'draco-watch-tail-'))
+  t.after(() => rm(work, { recursive: true, force: true }))
+  const file = join(work, 'video.mp4')
+  const prefix = Buffer.alloc(1024, 0x42)
+  await writeFile(file, prefix)
+
+  const total = 20 * 1024 * 1024
+  const source: ByteSource = {
+    filePath: async () => file,
+    totalSize: async () => total,
+    availableBytesAt: async (offset) => (offset < prefix.length ? prefix.length - offset : 0),
+    mimeType: () => 'video/mp4',
+    canPrioritize: () => false,
+    contiguousFromStart: async () => prefix.length
+  }
+
+  const startedAt = Date.now()
+  const tailRes = await serveByteSourceResponse(
+    source,
+    new Request('http://127.0.0.1/stream/test', { headers: { range: `bytes=${total - 4096}-${total - 1}` } }),
+    () => true
+  )
+  strictEqual(tailRes.status, 416)
+  ok(Date.now() - startedAt < 1000, 'far-ahead tail probe must not block for 45s')
+
+  const headRes = await serveByteSourceResponse(
+    source,
+    new Request('http://127.0.0.1/stream/test', { headers: { range: 'bytes=0-1023' } }),
+    () => false
+  )
+  strictEqual(headRes.status, 206)
+  const body = Buffer.from(await headRes.arrayBuffer())
+  deepStrictEqual(body, prefix)
 })

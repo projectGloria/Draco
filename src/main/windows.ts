@@ -208,7 +208,6 @@ export function createMainWindow(startMinimized: boolean): BrowserWindow {
     show: false,
     frame: false,
     backgroundColor: '#0b0e14',
-    titleBarStyle: 'hidden',
     icon: getIconPath(),
     webPreferences: { preload, sandbox: true, contextIsolation: true, autoplayPolicy: 'no-user-gesture-required' }
   })

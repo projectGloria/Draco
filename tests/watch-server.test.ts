@@ -137,7 +137,7 @@ describe('Watch while downloading (live streaming & demand prioritization)', () 
 
     deepStrictEqual(
       buildExternalPlayerArgs('mpv', 'http://127.0.0.1:9000/v.mp4', 'http://127.0.0.1:9000/a.m4a', 'My Video'),
-      ['--force-media-title=My Video', '--audio-file=http://127.0.0.1:9000/a.m4a', 'http://127.0.0.1:9000/v.mp4']
+      ['--force-seekable=yes', '--force-media-title=My Video', '--audio-file=http://127.0.0.1:9000/a.m4a', 'http://127.0.0.1:9000/v.mp4']
     )
 
     deepStrictEqual(

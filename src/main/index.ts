@@ -276,16 +276,28 @@ async function main(): Promise<void> {
       let newlyDone = 0
       let lastNewlyDoneName: string | null = null
       let hasActive = false
+      const newlyCompletedGroups = new Set<string>()
       const seen = new Set<string>()
       for (const t of tasks) {
         seen.add(t.id)
         if (t.status === 'done' && taskStatuses.get(t.id) !== 'done') {
-          newlyDone++
-          lastNewlyDoneName = t.filename
+          if (t.groupId) {
+            newlyCompletedGroups.add(t.groupId)
+          } else {
+            newlyDone++
+            lastNewlyDoneName = t.filename
+          }
         }
         taskStatuses.set(t.id, t.status)
         if (t.status === 'downloading' || t.status === 'probing' || t.status === 'processing' || t.status === 'scanning') {
           hasActive = true
+        }
+      }
+      for (const groupId of newlyCompletedGroups) {
+        const members = tasks.filter((t) => t.groupId === groupId)
+        if (members.length > 0 && members.every((t) => t.status === 'done')) {
+          newlyDone++
+          lastNewlyDoneName = members[0].groupName ?? members[0].filename
         }
       }
       // taskStatuses otherwise remembers every task id the app has ever seen,
@@ -1132,6 +1144,25 @@ async function handleHostMessageOnce(ctx: AppContext, message: HostMessage): Pro
         const error = err instanceof Error ? err.message : String(err)
         log.warn(`YouTube extraction prefetch failed: ${error}`)
         return { ok: false, primed: false, error }
+      }
+    }
+
+    case 'grabPage': {
+      try {
+        const result = await ctx.siteProjects.createFromSnapshot({
+          pageUrl: message.pageUrl,
+          pageTitle: message.pageTitle,
+          html: message.html,
+          cookie: message.cookie,
+          userAgent: message.userAgent
+        })
+        const host = new URL(message.pageUrl).hostname
+        send('toast', { kind: 'success', message: `Cloned ${host} (${result.added} resources)` })
+        return { ok: true, queued: result.added }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err)
+        log.warn(`grabPage failed for ${message.pageUrl}: ${msg}`)
+        return { ok: false, error: msg }
       }
     }
 

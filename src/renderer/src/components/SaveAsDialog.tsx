@@ -395,7 +395,7 @@ export default function SaveAsDialog({
     >
       {mediaMode && (
         <div className="mb-3.5 flex items-center gap-3 rounded-lg border border-line bg-white/[0.02] p-2">
-          <div className="w-[112px] h-[72px] shrink-0 overflow-hidden rounded-md bg-white/[0.04] grid place-items-center">
+          <div className="w-[128px] h-[72px] shrink-0 overflow-hidden rounded-md bg-white/[0.04] grid place-items-center">
             {preview ? <img src={preview} alt="Media preview" className="w-full h-full object-cover" /> : <FileIcon name={filename} className="w-7 h-7" />}
           </div>
           <div className="min-w-0 text-[12.5px] font-semibold line-clamp-2 break-words" title={youtube?.title || filename}>

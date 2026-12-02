@@ -335,3 +335,48 @@ export function TrackerIcon(props: GlyphProps): React.ReactElement {
     </Svg>
   )
 }
+
+export function ExternalLinkIcon(props: GlyphProps): React.ReactElement {
+  return (
+    <Svg {...props}>
+      <path d="M14 4h6v6" />
+      <path d="M10 14 20 4" />
+      <path d="M19 13.5V19a1.5 1.5 0 0 1-1.5 1.5h-12A1.5 1.5 0 0 1 4 19V6.5A1.5 1.5 0 0 1 5.5 5H11" />
+    </Svg>
+  )
+}
+
+export function ExportIcon(props: GlyphProps): React.ReactElement {
+  return (
+    <Svg {...props}>
+      <path d="M12 15V4M12 4l-4 4M12 4l4 4" />
+      <path d="M4.5 15v3.5A1.5 1.5 0 0 0 6 20h12a1.5 1.5 0 0 0 1.5-1.5V15" />
+    </Svg>
+  )
+}
+
+export function ImportIcon(props: GlyphProps): React.ReactElement {
+  return (
+    <Svg {...props}>
+      <path d="M12 4v11M12 15l-4-4M12 15l4-4" />
+      <path d="M4.5 15v3.5A1.5 1.5 0 0 0 6 20h12a1.5 1.5 0 0 0 1.5-1.5V15" />
+    </Svg>
+  )
+}
+
+export function CloseIcon(props: GlyphProps): React.ReactElement {
+  return (
+    <Svg {...props}>
+      <path d="M6 6l12 12M18 6L6 18" />
+    </Svg>
+  )
+}
+
+export function StopCircleIcon(props: GlyphProps): React.ReactElement {
+  return (
+    <Svg {...props}>
+      <circle cx="12" cy="12" r="8.6" />
+      <rect x="9" y="9" width="6" height="6" rx="1" fill="currentColor" stroke="none" />
+    </Svg>
+  )
+}

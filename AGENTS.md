@@ -26,21 +26,19 @@ Draco is a Windows-only download manager and standalone CLI built with Electron,
 - **Version Manifests:** Keep `package.json`, both root version fields in `package-lock.json`, and `gloria.toml` in sync. `extension/manifest.json` carries the browser extension's independent version.
 
 ## Personal Rules (Brain)
-
-- **Commit Format:** Use one plain sentence stating what changed and why. Omit conventional-commit prefixes.
-- **Path Privacy:** Use `C:\Users\you` in documentation, comments, and examples.
-- **Git Branching:** Work directly on `main` until explicitly told otherwise. Branches and worktrees require explicit instruction.
-- **Versioning (Minimal Changes):** For runtime or packaging changes to an alpha version, increment the alpha number once per uncommitted change set. Check `git diff HEAD` for a prior bump. Docs-only and read-only work skips version bumps.
-- **Versioning (Major/Minor Changes):** Ask for the exact target before changing major or minor versions or removing `-alpha` for breaking or major feature work.
-- **Window Chrome:** Use integrated frameless chrome with a drag region, double-click maximize, and custom window controls.
-- **Desktop Shell Lock:** Keep the shell at `100vw x 100vh` with `overflow: hidden`, internal scrolling, and `user-select: none` on UI chrome.
-- **Scrollbars:** Use themed 4–6 px scrollbars with transparent tracks and zero layout shift.
-- **Interactive Controls:** Style all form controls with explicit hover, active, focus-visible, and disabled states and 120–180 ms transitions.
+- **Commit Format:** Write one plain sentence stating what changed and why; do not use `feat:`/`fix:`/`chore:` conventional-commit prefixes.
+- **Releases:** Only through `/gloria-github-release` (`brain release`); never create release tags or releases by hand.
+- **Path Privacy:** Always use `C:\Users\you` in documentation, comments, and examples—never hardcode the local machine's real username.
+- **Window Chrome:** Disable native OS titlebars; build an integrated frameless titlebar with drag region, double-click maximize, and custom min/max/close controls.
+- **Desktop Shell Lock:** Lock the app shell to `100vw x 100vh` (`overflow: hidden`) with internal scroll panes and `user-select: none` on UI chrome.
+- **Scrollbars:** Ban raw OS scrollbars; use thin (4–6px) themed scrollbars with transparent tracks and zero layout shift.
+- **Interactive Controls:** Custom-style all form controls; define explicit `hover`, `active`, `focus-visible`, and `disabled` states with snappy 120–180ms transitions.
+- **Git Branching:** Never create new branches or git worktrees. Always work directly on `main` until explicitly told otherwise.
+- **Versioning:** Never bump versions during normal work. The user picks the version at release time and `/gloria-github-release` sets it in every version file at once; keep version files in sync with each other otherwise.
 
 ## Playbooks (Read Before Task)
-
-- **Packaging:** Read `.brain/building-the-project.md` before packaging, compiling release binaries, or building an installer.
-- **Release automation:** Read `.brain/github-actions.md` before editing workflow YAML, setting up release automation, or preparing a first release push. Follow Draco’s release workflow below for this repo.
+- **Building & Packaging:** Read `.brain/building-the-project.md` before packaging, compiling release binaries, or building an installer.
+- **GitHub Actions & Releases:** Read `.brain/github-actions.md` before creating/modifying `.github/workflows/*.yml`, setting up release automation, or debugging a failed release.
 
 ## Repo Guardrails & Gotchas
 
@@ -60,4 +58,4 @@ Draco is a Windows-only download manager and standalone CLI built with Electron,
 - Run `npm test` and `npm run build` for runtime changes. For Go bridge changes, run `npm run host`. For package changes, build with `npm run pack` and run the relevant packaged checks listed above.
 - When the application version changes, check all app version fields against one another and verify any authorized release tag matches the package version with a leading `v`.
 
-<!-- brain-sync: 6e57cfeb21b1 -->
+<!-- brain-sync: 5c5ab84327c4 repo: 526fbc027803 -->

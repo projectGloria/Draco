@@ -1,8 +1,10 @@
-import { useMemo } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import type { DisplayRow } from '@shared/groups'
+import type { InstalledBrowser } from '@shared/types'
 import { useApp } from '../store/app'
 import { formatBytes, formatSpeed } from '../lib/format'
 import { useT } from '../i18n'
+import { GlobeIcon } from './Icons'
 
 /**
  * The one-line summary along the bottom: what is running, how fast in total,
@@ -34,6 +36,15 @@ export default function StatusBar({
   const integration = useApp((s) => s.integration)
   const playlists = useApp((s) => s.playlists)
   const t = useT()
+  const [browsers, setBrowsers] = useState<InstalledBrowser[]>([])
+
+  useEffect(() => {
+    let cancelled = false
+    void window.api.listBrowsers()
+      .then((list) => { if (!cancelled) setBrowsers(list) })
+      .catch(() => {})
+    return () => { cancelled = true }
+  }, [])
 
   // Only one is shown; more than one at a time is rare and the line has room
   // for exactly one of them.
@@ -98,6 +109,17 @@ export default function StatusBar({
     integration !== null &&
     Object.values(integration.registered).some(Boolean)
 
+  const registeredBrowsers = browsers.filter(
+    (b) => b.icon && integration?.registered[b.id as keyof typeof integration.registered] === true
+  )
+  const visibleBrowsers = registeredBrowsers.length > 0
+    ? registeredBrowsers
+    : browsers.filter((b) => b.installed && b.icon).slice(0, 3)
+
+  const browserTooltip =
+    (visibleBrowsers.length > 0 ? visibleBrowsers.map((b) => b.label).join(', ') + ' · ' : '') +
+    (bridge && anyBrowser ? t('browserBridgeReady') : t('browserBridgeSetup'))
+
   return (
     <footer className="h-7 shrink-0 flex items-center gap-4 px-3 border-t border-line bg-white/[0.02] text-[11.5px] text-faint">
       <span
@@ -160,18 +182,29 @@ export default function StatusBar({
 
       <button
         onClick={onOpenOptions}
-        title={
-          bridge && anyBrowser
-            ? t('browserBridgeReady')
-            : t('browserBridgeSetup')
-        }
+        title={browserTooltip}
+        aria-label={browserTooltip}
         className="flex items-center gap-1.5 hover:text-ink transition-colors shrink-0"
       >
         <span
-          className="w-1.5 h-1.5 rounded-full"
+          className="w-1.5 h-1.5 rounded-full shrink-0"
           style={{ background: bridge && anyBrowser ? 'var(--color-ok)' : 'var(--color-warn)' }}
         />
-        {t('browser')}
+        {visibleBrowsers.length > 0 ? (
+          <span className="flex items-center gap-1">
+            {visibleBrowsers.map((browser) => (
+              <img
+                key={browser.id}
+                src={browser.icon!}
+                alt={browser.label}
+                draggable={false}
+                className="w-3.5 h-3.5 object-contain shrink-0"
+              />
+            ))}
+          </span>
+        ) : (
+          <GlobeIcon className="w-3.5 h-3.5 shrink-0" />
+        )}
       </button>
     </footer>
   )

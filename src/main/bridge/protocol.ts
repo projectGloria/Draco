@@ -127,6 +127,16 @@ export interface MediaMessage {
   extraHeaders?: Record<string, string>
 }
 
+export interface GrabPageMessage {
+  type: 'grabPage'
+  requestId?: string
+  pageUrl: string
+  pageTitle: string
+  html: string
+  cookie?: string
+  userAgent?: string
+}
+
 export type HostMessage =
   | PingMessage
   | ConfigMessage
@@ -136,6 +146,7 @@ export type HostMessage =
   | DownloadBatchMessage
   | YouTubeMessage
   | YouTubePrimeMessage
+  | GrabPageMessage
 
 export interface HostReply {
   ok: boolean
@@ -454,6 +465,20 @@ export function validateHostMessage(value: unknown): HostMessage {
         cookie: stringField('cookie', 1_000_000),
         userAgent: stringField('userAgent', 1024),
         extraHeaders
+      }
+    }
+    case 'grabPage': {
+      const html = message.html
+      if (typeof html !== 'string' || html.length === 0) throw new Error('Missing html')
+      if (html.length > 5 * 1024 * 1024) throw new Error('Invalid html')
+      return {
+        type,
+        ...(requestId ? { requestId } : {}),
+        pageUrl: urlField('pageUrl'),
+        pageTitle: stringField('pageTitle', 1000) ?? '',
+        html,
+        cookie: stringField('cookie', 1_000_000),
+        userAgent: stringField('userAgent', 1024)
       }
     }
     default:

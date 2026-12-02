@@ -10,6 +10,7 @@ import { createPortal } from 'react-dom'
 export interface MenuItem {
   /** A separator when omitted. */
   label?: string
+  icon?: React.ReactNode
   onClick?(): void
   disabled?: boolean
   danger?: boolean
@@ -69,12 +70,14 @@ export default function ContextMenu({
     }
   }, [onClose])
 
+  const hasLeading = items.some((item) => item.icon !== undefined || item.checked !== undefined)
+
   return createPortal(
     <div
       ref={menu}
       onMouseDown={(event) => event.stopPropagation()}
       onContextMenu={(event) => event.preventDefault()}
-      className="fixed z-[95] min-w-[190px] py-1 rounded-lg bg-raised border border-line-strong
+      className="fixed z-[95] min-w-[200px] py-1 rounded-lg bg-raised border border-line-strong
                  shadow-[0_18px_50px_rgba(0,0,0,0.6)] fade-up"
       style={{ left: pos.x, top: pos.y }}
     >
@@ -90,16 +93,20 @@ export default function ContextMenu({
               onClose()
             }}
             className={
-              'w-full flex items-center gap-2 px-3 py-[5px] text-left text-[12.5px] transition-colors ' +
+              'w-full flex items-center gap-2.5 px-3 py-[5.5px] text-left text-[12.5px] transition-colors ' +
               'disabled:opacity-35 disabled:cursor-not-allowed ' +
               (item.danger
                 ? 'text-err enabled:hover:bg-[rgba(248,113,113,0.12)]'
                 : 'text-muted enabled:hover:text-ink enabled:hover:bg-white/[0.07]')
             }
           >
-            {item.checked !== undefined && (
-              <span className="w-3 shrink-0" style={{ color: 'var(--accent)' }}>
-                {item.checked ? '✓' : ''}
+            {hasLeading && (
+              <span className="w-4 h-4 shrink-0 flex items-center justify-center">
+                {item.checked === true ? (
+                  <span style={{ color: 'var(--accent)' }}>✓</span>
+                ) : (
+                  item.icon ?? null
+                )}
               </span>
             )}
             <span className="truncate">{item.label}</span>

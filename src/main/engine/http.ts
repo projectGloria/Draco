@@ -157,11 +157,12 @@ export function getDispatcher(
   }
 
   const baseLookup = customLookup ?? (dns.lookup as unknown as LookupFn)
+  const connectTimeout = Math.min(timeoutMs, 15_000)
   const connectOptions = !allowPrivate
-    ? { lookup: createSafeLookup(baseLookup) }
+    ? { lookup: createSafeLookup(baseLookup), timeout: connectTimeout }
     : customLookup
-      ? { lookup: customLookup }
-      : undefined
+      ? { lookup: customLookup, timeout: connectTimeout }
+      : { timeout: connectTimeout }
 
   const options = {
     // Must comfortably exceed maxConnectionsPerTask x maxConcurrentTasks, or
@@ -175,7 +176,7 @@ export function getDispatcher(
     keepAliveMaxTimeout: 120_000,
     headersTimeout: timeoutMs,
     bodyTimeout: timeoutMs,
-    ...(connectOptions ? { connect: connectOptions } : {})
+    connect: connectOptions
   }
   const base = proxyUrl
     ? new ProxyAgent({ uri: proxyUrl, ...options })

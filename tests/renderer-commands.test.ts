@@ -147,7 +147,7 @@ test('task Properties follows a late probe name while preserving fields the user
   tree = renderer.render(TaskDetailDialog, props)
   assert.equal(fields(tree)[0].props.value, 'server-movie.mp4')
   assert.equal(fields(tree)[1].props.value, 'A description')
-  elements(tree).find((node) => node.type?.name === 'PrimaryButton').props.onClick()
+  fields(tree)[1].props.onBlur()
   await settle()
   assert.deepEqual(saved, { description: 'A description' }, 'saving a description must not rename the current filename or restart its queue')
 

@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process'
 import { readFile, rm, stat, statfs } from 'node:fs/promises'
-import { dirname } from 'node:path'
+import { dirname, isAbsolute, join } from 'node:path'
 import { logger } from '../log.ts'
 import { killTree } from '../proc.ts'
 
@@ -39,6 +39,8 @@ export interface MuxInput {
   path: string
   /** True when `path` is a concat list file rather than a media file. */
   concatList?: boolean
+  /** True when `path` is a local `.m3u8` HLS playlist referencing piece files. */
+  hlsPlaylist?: boolean
   language?: string | null
   title?: string | null
   isDefault?: boolean
@@ -49,17 +51,31 @@ export interface MuxOptions {
   inputPath: string
   /** Whether `inputPath` is a concat list rather than a single media file. */
   inputIsConcatList?: boolean
+  /** Whether `inputPath` is a local `.m3u8` HLS playlist. */
+  inputIsHlsPlaylist?: boolean
   audioInputPath?: string
   audioInputs?: MuxInput[]
   outputPath: string
   signal: AbortSignal
 }
 
-/** The `-f concat` preamble one input needs, or nothing for a plain file. */
-function inputArgs(input: { path: string; concatList?: boolean }): string[] {
+/** The demuxer preamble one input needs, or nothing for a plain file. */
+function inputArgs(input: { path: string; concatList?: boolean; hlsPlaylist?: boolean }): string[] {
+  if (input.hlsPlaylist) {
+    return [
+      '-fflags', '+genpts',
+      '-f', 'hls',
+      '-allowed_extensions', 'ALL',
+      '-allowed_segment_extensions', 'ALL',
+      '-extension_picky', '0',
+      '-i', input.path
+    ]
+  }
   // `-safe 0` because the list holds absolute paths; the list is written by
   // Draco into its own workspace and never contains anything a server chose.
-  return input.concatList ? ['-f', 'concat', '-safe', '0', '-i', input.path] : ['-i', input.path]
+  return input.concatList
+    ? ['-fflags', '+genpts', '-f', 'concat', '-safe', '0', '-i', input.path]
+    : ['-i', input.path]
 }
 
 export async function mux(options: MuxOptions): Promise<void> {
@@ -76,7 +92,11 @@ export async function mux(options: MuxOptions): Promise<void> {
     '-hide_banner',
     '-loglevel',
     'error',
-    ...inputArgs({ path: inputPath, concatList: options.inputIsConcatList })
+    ...inputArgs({
+      path: inputPath,
+      concatList: options.inputIsConcatList,
+      hlsPlaylist: options.inputIsHlsPlaylist
+    })
   ]
 
   if (audioInputs.length > 0) {
@@ -89,7 +109,7 @@ export async function mux(options: MuxOptions): Promise<void> {
     args.push('-map', '0')
   }
 
-  args.push('-c', 'copy')
+  args.push('-c', 'copy', '-avoid_negative_ts', 'make_zero')
 
   for (let index = 0; index < audioInputs.length; index++) {
     const input = audioInputs[index]
@@ -106,7 +126,7 @@ export async function mux(options: MuxOptions): Promise<void> {
 
   await ensureSpaceFor(
     [
-      { path: inputPath, concatList: options.inputIsConcatList },
+      { path: inputPath, concatList: options.inputIsConcatList, hlsPlaylist: options.inputIsHlsPlaylist },
       ...audioInputs
     ],
     outputPath
@@ -124,17 +144,19 @@ export async function mux(options: MuxOptions): Promise<void> {
  * what is missing.
  */
 async function ensureSpaceFor(
-  inputs: Array<{ path: string; concatList?: boolean }>,
+  inputs: Array<{ path: string; concatList?: boolean; hlsPlaylist?: boolean }>,
   outputPath: string
 ): Promise<void> {
   let needed = 0
   for (const input of inputs) {
     try {
-      // A concat list is a few kilobytes of filenames; what the output will
-      // cost is the sum of the pieces it names.
-      needed += input.concatList
-        ? await concatListBytes(input.path)
-        : (await stat(input.path)).size
+      // A concat list or HLS playlist is a few kilobytes of filenames; what the
+      // output will cost is the sum of the pieces it names.
+      needed += input.hlsPlaylist
+        ? await hlsPlaylistBytes(input.path)
+        : input.concatList
+          ? await concatListBytes(input.path)
+          : (await stat(input.path)).size
     } catch {
       return
     }
@@ -167,6 +189,22 @@ async function concatListBytes(listPath: string): Promise<number> {
   for (const line of text.split(/\r?\n/)) {
     const match = /^file\s+'(.*)'\s*$/.exec(line.trim())
     if (match) paths.push(match[1].replace(/'\\''/g, "'"))
+  }
+
+  const sizes = await Promise.all(
+    paths.map((path) => stat(path).then((info) => info.size).catch(() => 0))
+  )
+  return sizes.reduce((total, size) => total + size, 0)
+}
+
+async function hlsPlaylistBytes(listPath: string): Promise<number> {
+  const text = await readFile(listPath, 'utf8')
+  const baseDir = dirname(listPath)
+  const paths: string[] = []
+  for (const raw of text.split(/\r?\n/)) {
+    const line = raw.trim()
+    if (!line || line.startsWith('#')) continue
+    paths.push(isAbsolute(line) ? line : join(baseDir, line))
   }
 
   const sizes = await Promise.all(

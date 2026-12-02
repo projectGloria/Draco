@@ -3,7 +3,6 @@ import type { ColumnId, DownloadTask, TaskStatus } from '@shared/types'
 import { displaySource } from '@shared/display-source'
 import { formatBytes, formatEta, formatPercent, formatSpeed, formatWhen, percent } from '../lib/format'
 import type { DisplayRow, TaskGroup } from '@shared/groups'
-import { isPlayableMediaTask } from '@shared/playable-media'
 import { isQuotaHold } from '@shared/quota'
 import { moveQueueItem, orderedQueueIds } from '@shared/queue-order'
 import { useApp } from '../store/app'
@@ -11,7 +10,24 @@ import { useT, type TKey } from '../i18n'
 import { reportError, toast } from '../store/toasts'
 import ContextMenu, { type MenuItem, type MenuPosition } from './ContextMenu'
 import FileIcon, { SiteIcon } from './FileIcon'
-import { DownloadIcon, SortArrow, TorrentIcon } from './Icons'
+import {
+  CheckIcon,
+  CloseIcon,
+  CopyIcon,
+  DownloadIcon,
+  ExportIcon,
+  ExternalLinkIcon,
+  FolderIcon,
+  InfoIcon,
+  LayersIcon,
+  PauseIcon,
+  PlayIcon,
+  RefreshIcon,
+  SortArrow,
+  StopCircleIcon,
+  TorrentIcon,
+  TrashIcon
+} from './Icons'
 import ProgressBar from './ProgressBar'
 
 /**
@@ -101,14 +117,17 @@ export default function DownloadTable({
   const [menu, setMenu] = useState<{ at: MenuPosition; items: MenuItem[] } | null>(null)
   const [viewport, setViewport] = useState({ scrollTop: 0, height: 0, width: 0 })
   const [focusRow, setFocusRow] = useState<number | null>(null)
+  const [marquee, setMarquee] = useState<{ left: number; top: number; width: number; height: number } | null>(null)
   const body = useRef<HTMLDivElement>(null)
   const rowsRef = useRef(rows)
+  const displayRef = useRef(display)
   const selectionRef = useRef(selection)
   const queuesRef = useRef(queues)
   const onDetailsRef = useRef(onDetails)
   const onGroupDetailsRef = useRef(onGroupDetails)
   const onDeleteRef = useRef(onDelete)
   rowsRef.current = rows
+  displayRef.current = display
   selectionRef.current = selection
   queuesRef.current = queues
   onDetailsRef.current = onDetails
@@ -342,15 +361,86 @@ export default function DownloadTable({
 
   const handleDragEndRow = useCallback((): void => setDropTarget(null), [])
 
-  const hoverRow = useCallback((task: DownloadTask, event: React.MouseEvent): void => {
-    if (activeQueue) return
-    // Buttons === 1 means primary button is held down
-    if (event.buttons === 1) {
-      if (!selectionRef.current.includes(task.id)) {
-        clickRow(task.id, { ctrl: true, shift: false }, rowsRef.current)
+  /* ---------------------------------------------------------------- */
+  /* Marquee (rubber-band) selection                                   */
+  /* ---------------------------------------------------------------- */
+
+  const marqueeCleanup = useRef<(() => void) | null>(null)
+  useEffect(() => () => marqueeCleanup.current?.(), [])
+
+  const startMarquee = useCallback((event: React.MouseEvent<HTMLDivElement>): void => {
+    if (event.button !== 0 || activeQueue) return
+    const target = event.target as HTMLElement
+    if (target.closest('.download-header') || target.closest('.col-grip')) return
+    // Let dragging an already-selected finished row trigger OS file drag-out.
+    const rowEl = target.closest<HTMLElement>('[data-row-index]')
+    if (rowEl && rowEl.getAttribute('aria-pressed') === 'true') return
+
+    const container = body.current
+    if (!container) return
+
+    marqueeCleanup.current?.()
+    const rect = container.getBoundingClientRect()
+    const startX = event.clientX - rect.left + container.scrollLeft
+    const startY = event.clientY - rect.top + container.scrollTop
+    const additive = event.ctrlKey || event.metaKey || event.shiftKey
+    const baseSelection = additive ? selectionRef.current : []
+    let dragging = false
+
+    const updateSelectionForRect = (minY: number, maxY: number): void => {
+      const items = displayRef.current
+      const headerHeight = 32
+      const firstIdx = Math.max(0, Math.floor((minY - headerHeight) / ROW_HEIGHT))
+      const lastIdx = Math.min(items.length - 1, Math.floor((maxY - headerHeight) / ROW_HEIGHT))
+      const hitIds: string[] = []
+      for (let i = firstIdx; i <= lastIdx; i++) {
+        const entry = items[i]
+        if (!entry) continue
+        if (entry.kind === 'group') {
+          for (const task of entry.group.tasks) hitIds.push(task.id)
+        } else {
+          hitIds.push(entry.task.id)
+        }
       }
+      setSelection(additive ? [...new Set([...baseSelection, ...hitIds])] : hitIds)
     }
-  }, [clickRow, activeQueue])
+
+    const onMove = (moveEvent: MouseEvent): void => {
+      const box = container.getBoundingClientRect()
+      if (moveEvent.clientY < box.top + 36) container.scrollTop -= ROW_HEIGHT
+      else if (moveEvent.clientY > box.bottom - 24) container.scrollTop += ROW_HEIGHT
+
+      const curX = Math.max(0, Math.min(container.scrollWidth, moveEvent.clientX - box.left + container.scrollLeft))
+      const curY = Math.max(0, Math.min(container.scrollHeight, moveEvent.clientY - box.top + container.scrollTop))
+
+      if (!dragging) {
+        if (Math.hypot(curX - startX, curY - startY) < 4) return
+        dragging = true
+      }
+
+      const left = Math.min(startX, curX)
+      const top = Math.min(startY, curY)
+      const width = Math.abs(curX - startX)
+      const height = Math.abs(curY - startY)
+      setMarquee({ left, top, width, height })
+      updateSelectionForRect(top, top + height)
+    }
+
+    const cleanup = (): void => {
+      window.removeEventListener('mousemove', onMove)
+      window.removeEventListener('mouseup', onUp)
+      setMarquee(null)
+      marqueeCleanup.current = null
+    }
+
+    const onUp = (): void => {
+      cleanup()
+    }
+
+    window.addEventListener('mousemove', onMove)
+    window.addEventListener('mouseup', onUp)
+    marqueeCleanup.current = cleanup
+  }, [activeQueue, setSelection])
 
   const openTask = useCallback((task: DownloadTask): void => {
     if (task.kind !== 'torrent' && task.status === 'done') {
@@ -389,54 +479,74 @@ export default function DownloadTable({
     const ids = group.tasks.map((task) => task.id)
     setSelection(ids)
     const running = group.tasks.some((task) => task.status === 'downloading' || task.status === 'probing' || task.status === 'queued' || task.status === 'processing' || task.status === 'scanning')
+    const allDone = group.tasks.every((task) => task.status === 'done')
 
     const items: MenuItem[] = [
-      { label: t('propertiesCount', { count: ids.length }), onClick: () => onGroupDetailsRef.current(group.id) },
+      ...(group.id.startsWith('site:')
+        ? (() => {
+            const entry =
+              group.tasks.find((task) => task.filename.toLowerCase() === 'index.html' && task.status === 'done') ??
+              group.tasks.find((task) => /\.html?$/i.test(task.filename) && task.status === 'done')
+            return entry
+              ? [
+                  {
+                    label: t('open'),
+                    icon: <ExternalLinkIcon className="w-3.5 h-3.5" />,
+                    onClick: () => void window.api.openFile(entry.id).catch((err) => reportError(t('openFileFailed'), err))
+                  }
+                ]
+              : []
+          })()
+        : []),
+      { label: t('propertiesCount', { count: ids.length }), icon: <InfoIcon className="w-3.5 h-3.5" />, onClick: () => onGroupDetailsRef.current(group.id) },
       {},
-      {
-        label: running ? t('stopCount', { count: ids.length }) : t('resumeCount', { count: ids.length }),
-        onClick: () => {
-          const call = running ? window.api.pauseTasks(ids) : window.api.startTasks(ids)
-          void call.catch((err) => reportError(t('commandFailed'), err))
-        }
-      },
+      ...(!allDone
+        ? [
+            {
+              label: running ? t('stopCount', { count: ids.length }) : t('resumeCount', { count: ids.length }),
+              icon: running ? <PauseIcon className="w-3.5 h-3.5" /> : <PlayIcon className="w-3.5 h-3.5" />,
+              onClick: () => {
+                const call = running ? window.api.pauseTasks(ids) : window.api.startTasks(ids)
+                void call.catch((err) => reportError(t('commandFailed'), err))
+              }
+            }
+          ]
+        : []),
       {
         label: t('openFolder'),
+        icon: <FolderIcon className="w-3.5 h-3.5" />,
         onClick: () => void window.api.revealFile(group.tasks[0].id)
           .catch((err) => reportError(t('openFolderFailed'), err))
       },
       {}
     ]
 
-    for (const queue of queuesRef.current) {
-      items.push({
-        label: t('moveToQueue') + ': ' + queue.name,
-        checked: group.tasks.every((task) => task.queueId === queue.id),
-        onClick: () => void patchQueue(ids, queue.id, t('queueMoveFailed'))
-      })
-    }
-    if (queuesRef.current.length > 0) {
-      items.push({
-        label: t('noQueue'),
-        disabled: group.tasks.every((task) => !task.queueId),
-        onClick: () => void patchQueue(ids, null, t('queueMoveFailed'))
-      })
-      items.push({})
+    if (!allDone) {
+      for (const queue of queuesRef.current) {
+        items.push({
+          label: t('moveToQueue') + ': ' + queue.name,
+          icon: <LayersIcon className="w-3.5 h-3.5" />,
+          checked: group.tasks.every((task) => task.queueId === queue.id),
+          onClick: () => void patchQueue(ids, queue.id, t('queueMoveFailed'))
+        })
+      }
+      if (queuesRef.current.length > 0) {
+        items.push({
+          label: t('noQueue'),
+          icon: <CloseIcon className="w-3.5 h-3.5" />,
+          disabled: group.tasks.every((task) => !task.queueId),
+          onClick: () => void patchQueue(ids, null, t('queueMoveFailed'))
+        })
+        items.push({})
+      }
     }
 
     items.push({
-      label: t('exportCount', { count: ids.length }),
-      onClick: () => {
-        void window.api
-          .exportDownloads(ids)
-          .then((count) => {
-            if (count > 0) toast('success', t('exportedCount', { count }))
-          })
-          .catch((err) => reportError(t('exportFailed'), err))
-      }
+      label: t('deleteCount', { count: ids.length }),
+      icon: <TrashIcon className="w-3.5 h-3.5" />,
+      danger: true,
+      onClick: () => onDeleteRef.current(ids)
     })
-    items.push({})
-    items.push({ label: t('deleteCount', { count: ids.length }), danger: true, onClick: () => onDeleteRef.current(ids) })
 
     setMenu({ at: { x: event.clientX, y: event.clientY }, items })
   }, [setSelection, t])
@@ -451,63 +561,66 @@ export default function DownloadTable({
     const ids = currentSelection.includes(task.id) ? currentSelection : [task.id]
     if (!currentSelection.includes(task.id)) setSelection([task.id])
 
-    const running = ids.some((id) => {
-      const row = currentRows.find((r) => r.id === id)
-      return row?.status === 'downloading' || row?.status === 'probing' || row?.status === 'queued' || row?.status === 'processing' || row?.status === 'scanning'
-    })
+    const selectedTasks = ids
+      .map((id) => currentRows.find((r) => r.id === id))
+      .filter((r): r is DownloadTask => r !== undefined)
+    const running = selectedTasks.some((row) =>
+      row.status === 'downloading' || row.status === 'probing' || row.status === 'queued' || row.status === 'processing' || row.status === 'scanning'
+    )
+    const allDone = selectedTasks.length > 0 && selectedTasks.every((row) => row.status === 'done')
 
     const items: MenuItem[] = [
-      {
-        label: running ? t('stop') : t('resume'),
-        disabled: task.status === 'done' && !running,
-        onClick: () => {
-          const call = running ? window.api.pauseTasks(ids) : window.api.startTasks(ids)
-          void call.catch((err) => reportError(t('commandFailed'), err))
-        }
-      },
-      { label: t('redownload'), onClick: () => void window.api.redownload(task.id).catch((err) => reportError(t('redownloadFailed'), err)) },
-      {},
-      {
-        label: t('open'),
-        disabled: task.status !== 'done',
-        onClick: () => void window.api.openFile(task.id).catch((err) => reportError(t('openFileFailed'), err))
-      },
-      ...(isPlayableMediaTask(task)
+      ...(!allDone
         ? [
             {
-              label: t('watchOpenExternal'),
-              disabled: task.received <= 0 && task.status !== 'downloading' && task.status !== 'done',
+              label: running ? t('stop') : t('resume'),
+              icon: running ? <PauseIcon className="w-3.5 h-3.5" /> : <PlayIcon className="w-3.5 h-3.5" />,
               onClick: () => {
-                void window.api
-                  .watchExternal(task.id)
-                  .then((ok) => {
-                    if (!ok) toast('info', t('watchExternalFailed'))
-                  })
-                  .catch((err) => reportError(t('watchExternalFailed'), err))
+                const call = running ? window.api.pauseTasks(ids) : window.api.startTasks(ids)
+                void call.catch((err) => reportError(t('commandFailed'), err))
               }
             }
           ]
         : []),
       {
+        label: t('redownload'),
+        icon: <RefreshIcon className="w-3.5 h-3.5" />,
+        onClick: () => void window.api.redownload(task.id).catch((err) => reportError(t('redownloadFailed'), err))
+      },
+      {},
+      {
+        label: t('open'),
+        icon: <ExternalLinkIcon className="w-3.5 h-3.5" />,
+        disabled: task.status !== 'done',
+        onClick: () => void window.api.openFile(task.id).catch((err) => reportError(t('openFileFailed'), err))
+      },
+      {
         label: t('openFolder'),
+        icon: <FolderIcon className="w-3.5 h-3.5" />,
         onClick: () => void window.api.revealFile(task.id).catch((err) => reportError(t('openFolderFailed'), err))
       },
       {
         label: t('copyUrl'),
+        icon: <CopyIcon className="w-3.5 h-3.5" />,
         onClick: () => {
-          void window.api.copyToClipboard(task.url)
+          void window.api.copyToClipboard(task.youtube?.pageUrl ?? task.url)
           toast('info', t('urlCopied'))
         }
       },
-      { label: t('properties'), onClick: () => onDetailsRef.current(task.id) },
+      {
+        label: t('properties'),
+        icon: <InfoIcon className="w-3.5 h-3.5" />,
+        onClick: () => onDetailsRef.current(task.id)
+      },
       {}
     ]
 
     // Only offered for a torrent that has finished, which is the only row that
     // can still be uploading. `stopSeeding` reports whether it actually was.
     if (task.kind === 'torrent' && task.status === 'done') {
-      items.splice(2, 0, {
+      items.splice(1, 0, {
         label: t('stopSeeding'),
+        icon: <StopCircleIcon className="w-3.5 h-3.5" />,
         onClick: () => {
           void window.api
             .stopSeeding(ids)
@@ -517,61 +630,137 @@ export default function DownloadTable({
       })
     }
 
-    for (const queue of currentQueues) {
-      items.push({
-        label: t('moveToQueue') + ': ' + queue.name,
-        checked: ids.every((id) => currentRows.find((r) => r.id === id)?.queueId === queue.id),
-        onClick: () => void patchQueue(ids, queue.id, t('queueMoveFailed'))
-      })
-    }
-    if (currentQueues.length > 0) {
-      items.push({
-        label: t('noQueue'),
-        disabled: ids.every((id) => !currentRows.find((r) => r.id === id)?.queueId),
-        onClick: () => void patchQueue(ids, null, t('queueMoveFailed'))
-      })
-      items.push({})
+    if (!allDone) {
+      for (const queue of currentQueues) {
+        items.push({
+          label: t('moveToQueue') + ': ' + queue.name,
+          icon: <LayersIcon className="w-3.5 h-3.5" />,
+          checked: ids.every((id) => currentRows.find((r) => r.id === id)?.queueId === queue.id),
+          onClick: () => void patchQueue(ids, queue.id, t('queueMoveFailed'))
+        })
+      }
+      if (currentQueues.length > 0) {
+        items.push({
+          label: t('noQueue'),
+          icon: <CloseIcon className="w-3.5 h-3.5" />,
+          disabled: ids.every((id) => !currentRows.find((r) => r.id === id)?.queueId),
+          onClick: () => void patchQueue(ids, null, t('queueMoveFailed'))
+        })
+        items.push({})
+      }
     }
 
-    // List-level, and put here because right-clicking the list is where a
-    // person looks for what can be done to it. Export takes the selection;
-    // import never starts what it adds.
-    items.push({})
     items.push({
-      label: ids.length > 1 ? t('exportCount', { count: ids.length }) : t('exportOne'),
-      onClick: () => {
-        void window.api
-          .exportDownloads(ids)
-          .then((count) => {
-            if (count > 0) toast('success', t('exportedCount', { count }))
-          })
-          .catch((err) => reportError(t('exportFailed'), err))
-      }
+      label: t('delete'),
+      icon: <TrashIcon className="w-3.5 h-3.5" />,
+      danger: true,
+      onClick: () => onDeleteRef.current(ids)
     })
-    items.push({
-      label: t('importList'),
-      onClick: () => {
-        void window.api
-          .importDownloads()
-          .then((count) => {
-            if (count > 0) toast('success', t('importedCount', { count }))
-          })
-          .catch((err) => reportError(t('importFailed'), err))
-      }
-    })
-    items.push({})
-
-    items.push({ label: t('delete'), danger: true, onClick: () => onDeleteRef.current(ids) })
 
     setMenu({ at: { x: event.clientX, y: event.clientY }, items })
   }, [setSelection, t])
+
+  const selectedTasks = useMemo(() => {
+    if (selection.length <= 1) return []
+    const byId = new Map(rows.map((row) => [row.id, row]))
+    return selection.map((id) => byId.get(id)).filter((task): task is DownloadTask => Boolean(task))
+  }, [selection, rows])
+  const selectedRowCount = useMemo(() => {
+    if (selection.length === 0) return 0
+    let count = 0
+    for (const row of display) {
+      if (row.kind === 'group') {
+        if (row.group.tasks.some((task) => selectedIds.has(task.id))) count++
+      } else if (selectedIds.has(row.task.id)) {
+        count++
+      }
+    }
+    return count
+  }, [display, selectedIds, selection.length])
+  const selectedRunning = selectedTasks.some(
+    (task) => task.status === 'downloading' || task.status === 'probing' || task.status === 'queued' || task.status === 'processing' || task.status === 'scanning'
+  )
+  const selectedResumable = selectedTasks.some(
+    (task) => task.status === 'paused' || task.status === 'error' || task.status === 'missing'
+  )
+  const selectedTotalBytes = selectedTasks.reduce((sum, task) => sum + (task.size ?? task.expectedSize ?? 0), 0)
 
   /* ---------------------------------------------------------------- */
 
   return (
     <div className="flex-1 min-h-0 min-w-0 flex flex-col">
+      {selectedRowCount > 1 && (
+        <header className="h-[46px] shrink-0 px-4 border-b border-line bg-white/[0.02] flex items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <CheckIcon className="w-4 h-4 text-[var(--accent)] shrink-0" />
+            <div className="min-w-0">
+              <div className="text-[12.5px] font-semibold truncate">
+                {t('itemsSelected', { count: selectedRowCount })}
+              </div>
+              <div className="text-[10.5px] text-faint truncate">
+                {selectedTotalBytes > 0 ? `${formatBytes(selectedTotalBytes)} · ` : ''}
+                {t('multiSelectHint')}
+              </div>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-1.5 shrink-0">
+            {selectedResumable && (
+              <button
+                type="button"
+                onClick={() => void window.api.startTasks(selection).catch((err) => reportError(t('resumeFailed'), err))}
+                className="h-7 px-2.5 rounded-lg border border-line bg-white/[0.03] hover:bg-white/[0.08] text-[11.5px] font-medium text-ink flex items-center gap-1.5 transition-colors"
+              >
+                <PlayIcon className="w-3 h-3" />
+                {t('resume')}
+              </button>
+            )}
+            {selectedRunning && (
+              <button
+                type="button"
+                onClick={() => void window.api.pauseTasks(selection).catch((err) => reportError(t('stopFailed'), err))}
+                className="h-7 px-2.5 rounded-lg border border-line bg-white/[0.03] hover:bg-white/[0.08] text-[11.5px] font-medium text-ink flex items-center gap-1.5 transition-colors"
+              >
+                <PauseIcon className="w-3 h-3" />
+                {t('stop')}
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => {
+                void window.api
+                  .exportDownloads(selection)
+                  .then((count) => {
+                    if (count > 0) toast('success', t('exportedCount', { count }))
+                  })
+                  .catch((err) => reportError(t('exportFailed'), err))
+              }}
+              className="h-7 px-2.5 rounded-lg border border-line bg-white/[0.03] hover:bg-white/[0.08] text-[11.5px] font-medium text-ink flex items-center gap-1.5 transition-colors"
+            >
+              <ExportIcon className="w-3.5 h-3.5" />
+              {t('exportAsList')}
+            </button>
+            <button
+              type="button"
+              onClick={() => onDelete(selection)}
+              className="h-7 px-2.5 rounded-lg border border-[rgba(248,113,113,0.3)] bg-[rgba(248,113,113,0.1)] hover:bg-[rgba(248,113,113,0.2)] text-[11.5px] font-medium text-err flex items-center gap-1.5 transition-colors"
+            >
+              <TrashIcon className="w-3.5 h-3.5" />
+              {t('removeAll')}
+            </button>
+            <button
+              type="button"
+              onClick={() => setSelection([])}
+              title={t('clearSelection')}
+              className="h-7 w-7 rounded-lg grid place-items-center text-faint hover:text-ink hover:bg-white/[0.07] transition-colors"
+            >
+              <CloseIcon className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        </header>
+      )}
       <div
-        className="flex-1 min-h-0 overflow-auto"
+        className="flex-1 min-h-0 overflow-auto relative"
         ref={body}
         onScroll={(event) => {
           // Read the element now, not inside the updater. React nulls
@@ -591,9 +780,10 @@ export default function DownloadTable({
           if (event.target === event.currentTarget) {
             setSelection([])
           }
+          startMarquee(event)
         }}
       >
-        <div style={{ minWidth }} onMouseDown={(event) => {
+        <div className="relative" style={{ minWidth }} onMouseDown={(event) => {
           if (event.target === event.currentTarget) {
             setSelection([])
           }
@@ -679,13 +869,24 @@ export default function DownloadTable({
                   onDragOver={handleDragOverRow}
                   onDrop={dropTask}
                   onDragEnd={handleDragEndRow}
-                  onMouseEnter={hoverRow}
                   onOpen={openTask}
                   onMenu={rowMenu}
                   onNavigate={navigateRow}
                 />
               ))}
             </div>
+          )}
+          {marquee && (
+            <div
+              className="pointer-events-none absolute z-20 rounded-[2px] border border-[var(--accent)]"
+              style={{
+                left: marquee.left,
+                top: marquee.top,
+                width: marquee.width,
+                height: marquee.height,
+                background: 'color-mix(in srgb, var(--accent) 18%, transparent)'
+              }}
+            />
           )}
         </div>
       </div>
@@ -805,7 +1006,6 @@ const Row = memo(function Row({
   onDragOver,
   onDrop,
   onDragEnd,
-  onMouseEnter,
   onOpen,
   onMenu,
   onNavigate
@@ -826,7 +1026,6 @@ const Row = memo(function Row({
   onDragOver(taskId: string, event: React.DragEvent): void
   onDrop(task: DownloadTask, event: React.DragEvent): void
   onDragEnd(): void
-  onMouseEnter(task: DownloadTask, event: React.MouseEvent): void
   onOpen(task: DownloadTask): void
   onMenu(event: React.MouseEvent, task: DownloadTask): void
   onNavigate(index: number, key: string): void
@@ -846,13 +1045,12 @@ const Row = memo(function Row({
         boxShadow: dropTarget ? 'inset 0 2px 0 var(--accent)' : selected ? 'inset 2px 0 0 var(--accent)' : undefined,
         cursor: reorderable ? 'grab' : undefined
       }}
-      draggable={reorderable || task.status === 'done'}
+      draggable={reorderable || (task.status === 'done' && selected)}
       onDragOver={(event) => onDragOver(task.id, event)}
       onDrop={(event) => onDrop(task, event)}
       onDragEnd={onDragEnd}
       onDragStart={(event) => onDragStart(task, event)}
       onMouseDown={(event) => onSelect(task, event)}
-      onMouseEnter={(event) => onMouseEnter(task, event)}
       onDoubleClick={() => onOpen(task)}
       onContextMenu={(event) => onMenu(event, task)}
       onKeyDown={(event) => {

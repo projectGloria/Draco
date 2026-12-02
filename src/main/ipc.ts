@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import { access, constants, readFile, rename, writeFile } from 'node:fs/promises'
+import { access, constants, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { existsSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { app, BrowserWindow, clipboard, dialog, ipcMain, nativeImage, shell } from 'electron'
@@ -50,6 +50,7 @@ import { thumbnailFor } from './thumbnails.ts'
 import { checkCookies } from './cookie-check.ts'
 import { analyzeConnection } from './connection-detect.ts'
 import { LoopbackWatchServer, launchExternalPlayerForTask } from './media/external-player.ts'
+import { SitePreviewServer } from './site-grabber/preview-server.ts'
 import { listBrowsers } from './browser-icons.ts'
 import {
   registerShellHandlers,
@@ -493,6 +494,7 @@ function safeSaveDialog(options: Electron.SaveDialogOptions, parent?: BrowserWin
 
 export function registerIpc(ctx: AppContext): void {
   const loopbackWatch = new LoopbackWatchServer(ctx.manager, () => getPaths().tempDir)
+  const sitePreview = new SitePreviewServer()
 
   // When the handoff-window cap evicts a window, its pending request must go
   // with it, or the request lingers until the list cap evicts it instead.
@@ -732,9 +734,29 @@ export function registerIpc(ctx: AppContext): void {
   })
   handle('tasks:pause', (ids: string[]) => ctx.manager.pause(ids, true))
   handle('tasks:pauseAll', () => ctx.manager.pauseAll(true))
-  handle('tasks:remove', (ids: string[], deleteFiles: boolean) =>
-    ctx.manager.remove(ids, deleteFiles)
-  )
+  handle('tasks:remove', async (ids: string[], deleteFiles: boolean) => {
+    const siteGroups = new Set<string>()
+    for (const id of ids) {
+      const groupId = ctx.manager.get(id)?.groupId
+      if (groupId?.startsWith('site:')) siteGroups.add(groupId)
+    }
+    await ctx.manager.remove(ids, deleteFiles)
+
+    if (siteGroups.size > 0) {
+      const remaining = new Set(ctx.manager.list().map((task) => task.groupId).filter(Boolean))
+      for (const groupId of siteGroups) {
+        if (remaining.has(groupId)) continue
+        const projectId = groupId.slice('site:'.length)
+        const project = ctx.siteProjects.list().find((candidate) => candidate.id === projectId)
+        if (deleteFiles && project?.rootDir) {
+          await rm(project.rootDir, { recursive: true, force: true }).catch(() => {})
+        }
+        if (project) {
+          await ctx.siteProjects.remove(project.id).catch(() => {})
+        }
+      }
+    }
+  })
   handle('tasks:removeCompleted', () => ctx.manager.removeCompleted())
 
   handle('tasks:update', async (id: string, patch: TaskPatch) => {
@@ -888,6 +910,15 @@ export function registerIpc(ctx: AppContext): void {
   handle('tasks:open', async (id: string) => {
     const target = await openable(ctx, id)
     if (!target) return false
+    const task = ctx.manager.get(id)
+    if (task?.groupId?.startsWith('site:') && /\.html?$/i.test(target)) {
+      const rootDir =
+        ctx.siteProjects.list().find((project) => `site:${project.id}` === task.groupId)?.rootDir ??
+        dirname(target)
+      const url = await sitePreview.urlFor(rootDir, target)
+      await shell.openExternal(url)
+      return true
+    }
     // openPath resolves to an error string rather than rejecting; an empty one
     // is the only success.
     return (await shell.openPath(target)) === ''

@@ -1,14 +1,16 @@
 import { useEffect, useRef, useState } from 'react'
 import type { DownloadTask, Segment, TaskLiveDetail } from '@shared/types'
-import { displaySource } from '@shared/display-source'
+import { displayTaskUrl } from '@shared/display-source'
+import { shortYouTubeUrl, youtubeThumbnailUrl } from '@shared/youtube-link'
 import { formatBytes, formatEta, formatSpeed, formatWhen, percent } from '../lib/format'
 import { isPlayableMediaExtension, isPlayableMediaTask } from '@shared/playable-media'
 import { useT } from '../i18n'
+import { useThumbnail } from '../lib/icons'
 import { HISTORY_SAMPLES, speedHistory } from '../lib/history'
 import { recoveryHint } from '@shared/recovery'
 import { categoryName, useApp } from '../store/app'
 import { reportError, toast } from '../store/toasts'
-import Dialog, { GhostButton, PrimaryButton } from './Dialog'
+import Dialog, { GhostButton } from './Dialog'
 import ContextMenu, { type MenuPosition } from './ContextMenu'
 import FileIcon from './FileIcon'
 import ProgressBar, { barColor } from './ProgressBar'
@@ -113,19 +115,16 @@ export default function TaskDetailDialog({
 
   const running = task.status === 'downloading' || task.status === 'probing' || task.status === 'queued' ||
     task.status === 'processing' || task.status === 'scanning'
-  const dirty =
-    filename !== task.filename || description !== task.description || (queueId || null) !== task.queueId
   const hint = recoveryHint(task)
   const showContents = task.kind === 'torrent' && torrentTab === 'content'
+  const canonicalUrl = task.youtube?.pageUrl ?? task.sourceUrl ?? task.url
+  const shownUrl = displayTaskUrl(task)
+  const copyAddress = shortYouTubeUrl(canonicalUrl) ?? canonicalUrl
+  const thumbnail = useThumbnail(task.thumbnailUrl ?? youtubeThumbnailUrl(canonicalUrl))
 
-  async function save(): Promise<void> {
+  async function patchTask(patch: { filename?: string; description?: string; queueId?: string | null }): Promise<void> {
     try {
-      await window.api.updateTask(id, {
-        ...(task.kind !== 'torrent' && filename.trim() !== task.filename ? { filename: filename.trim() } : {}),
-        ...(description !== task.description ? { description } : {}),
-        ...((queueId || null) !== task.queueId ? { queueId: queueId || null } : {})
-      })
-      toast('success', t('saved'))
+      await window.api.updateTask(id, patch)
     } catch (err) {
       reportError(t('saveFailed'), err)
     }
@@ -134,7 +133,7 @@ export default function TaskDetailDialog({
   return (
     <Dialog
       title={task.filename}
-      subtitle={displaySource(task.url)}
+      subtitle={shownUrl}
       width={task.kind === 'torrent' ? 1080 : 740}
       height={task.kind === 'torrent' ? 600 : undefined}
       onClose={onClose}
@@ -142,7 +141,7 @@ export default function TaskDetailDialog({
         <>
           <GhostButton
             onClick={() => {
-              void window.api.copyToClipboard(task.url)
+              void window.api.copyToClipboard(copyAddress)
               toast('info', t('urlCopied'))
             }}
           >
@@ -165,23 +164,24 @@ export default function TaskDetailDialog({
             onClick={() => {
               const call = running
                 ? window.api.pauseTasks([id])
-                : task.status === 'missing'
+                : task.status === 'missing' || task.status === 'done'
                   ? window.api.redownload(id)
                   : window.api.startTasks([id])
               void call.catch((err) => reportError(t('commandFailed'), err))
             }}
-            disabled={task.status === 'done'}
           >
-            {running ? t('stop') : task.status === 'missing' ? t('redownload') : task.status === 'error' ? t('retry') : t('resume')}
+            {running ? t('stop') : task.status === 'missing' || task.status === 'done' ? t('redownload') : task.status === 'error' ? t('retry') : t('resume')}
           </GhostButton>
-          <PrimaryButton onClick={() => void save()} disabled={!dirty}>
-            {t('save')}
-          </PrimaryButton>
         </>
       }
     >
       <div className={showContents ? 'flex h-full flex-col' : undefined}>
-        <Overview task={task} categoryLabel={showContents ? undefined : categoryName(categories, task.categoryId)} />
+        <Overview
+          task={task}
+          shownUrl={shownUrl}
+          thumbnail={thumbnail}
+          categoryLabel={showContents ? undefined : categoryName(categories, task.categoryId)}
+        />
         {task.kind === 'torrent' ? (
           <TorrentDetails task={task} tab={torrentTab} onTabChange={setTorrentTab} />
         ) : (
@@ -205,7 +205,9 @@ export default function TaskDetailDialog({
               <div className="mt-3 space-y-1.5 max-h-[220px] overflow-y-auto pr-1">
                 {task.segments.length === 0 ? (
                   <p className="text-[12px] text-faint py-3">
-                    No connections yet — the download has not been started.
+                    {task.status === 'done'
+                      ? t('downloadComplete')
+                      : 'No connections yet — the download has not been started.'}
                   </p>
                 ) : (
                   task.segments.map((segment, index) => (
@@ -235,6 +237,12 @@ export default function TaskDetailDialog({
                 value={filename}
                 disabled={task.kind === 'torrent'}
                 onChange={(event) => setFilename(event.target.value)}
+                onBlur={() => {
+                  const trimmed = filename.trim()
+                  if (task.kind !== 'torrent' && trimmed && trimmed !== task.filename) {
+                    void patchTask({ filename: trimmed })
+                  }
+                }}
                 spellCheck={false}
                 className="field text-[12.5px]"
               />
@@ -244,7 +252,11 @@ export default function TaskDetailDialog({
               <label className="label">{t('queue')}</label>
               <select
                 value={queueId}
-                onChange={(event) => setQueueId(event.target.value)}
+                onChange={(event) => {
+                  const next = event.target.value
+                  setQueueId(next)
+                  void patchTask({ queueId: next || null })
+                }}
                 className="field text-[12.5px]"
               >
                 <option value="">None</option>
@@ -260,6 +272,11 @@ export default function TaskDetailDialog({
               <input
                 value={description}
                 onChange={(event) => setDescription(event.target.value)}
+                onBlur={() => {
+                  if (description !== task.description) {
+                    void patchTask({ description })
+                  }
+                }}
                 placeholder={t('optional')}
                 className="field text-[12.5px]"
               />
@@ -654,9 +671,13 @@ function SectionLabel({ children }: { children: React.ReactNode }): React.ReactE
 
 function Overview({
   task,
+  shownUrl,
+  thumbnail,
   categoryLabel
 }: {
   task: DownloadTask
+  shownUrl: string
+  thumbnail: string | null
   categoryLabel?: string
 }): React.ReactElement {
   const t = useT()
@@ -664,25 +685,37 @@ function Overview({
 
   return (
     <div className="shrink-0">
-      <div className="flex items-end justify-between gap-4 mb-2">
-        <div className="tnum text-[13px]">
-          <span className="font-semibold">{formatBytes(task.received)}</span>
-          <span className="text-faint"> of {formatBytes(task.size)}</span>
-          {done !== null && <span className="text-faint"> · {done.toFixed(1)}%</span>}
-        </div>
-        <div className="tnum text-[12px] text-right">
-          {task.status === 'downloading' && (
-            <>
-              <span style={{ color: 'var(--accent)' }} className="font-semibold">
-                {formatSpeed(task.speed)}
-              </span>
-              {task.eta !== null && <span className="text-faint"> · {formatEta(task.eta)} left</span>}
-            </>
-          )}
+      <div className="flex items-start gap-4">
+        {thumbnail && (
+          <img
+            src={thumbnail}
+            alt=""
+            draggable={false}
+            className="w-[128px] h-[72px] rounded-lg object-cover border border-line shrink-0 bg-black/20"
+          />
+        )}
+        <div className="flex-1 min-w-0">
+          <div className="flex items-end justify-between gap-4 mb-2">
+            <div className="tnum text-[13px]">
+              <span className="font-semibold">{formatBytes(task.received)}</span>
+              <span className="text-faint"> of {formatBytes(task.size)}</span>
+              {done !== null && <span className="text-faint"> · {done.toFixed(1)}%</span>}
+            </div>
+            <div className="tnum text-[12px] text-right">
+              {task.status === 'downloading' && (
+                <>
+                  <span style={{ color: 'var(--accent)' }} className="font-semibold">
+                    {formatSpeed(task.speed)}
+                  </span>
+                  {task.eta !== null && <span className="text-faint"> · {formatEta(task.eta)} left</span>}
+                </>
+              )}
+            </div>
+          </div>
+
+          <ProgressBar percent={done} status={task.status} height={8} />
         </div>
       </div>
-
-      <ProgressBar percent={done} status={task.status} height={8} />
 
       {categoryLabel !== undefined && <div className="mt-3 grid grid-cols-4 gap-3 text-[11.5px]">
         <Fact label={t('status')} value={task.status} />
@@ -690,7 +723,7 @@ function Overview({
         <Fact label={t('category')} value={categoryLabel || '—'} />
         <Fact label={t('added')} value={formatWhen(task.createdAt)} />
         <Fact label={t('savedIn')} value={task.dir} wide />
-        <Fact label={t('server')} value={displaySource(task.finalUrl || task.url)} wide />
+        <Fact label={t('server')} value={shownUrl} wide />
       </div>}
     </div>
   )

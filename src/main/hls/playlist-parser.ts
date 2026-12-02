@@ -6,6 +6,7 @@ export interface HlsSegment {
   byteRange: { offset: number; length: number } | null
   key: { url: string; iv: string | null } | null
   duration: number
+  discontinuity?: boolean
 }
 
 export interface MediaPlaylist {
@@ -119,6 +120,7 @@ export function parseMediaPlaylist(text: string, baseUrl: string, options: Playl
 
   let duration = 0
   let pendingDuration = 0
+  let pendingDiscontinuity = false
   let pendingRange: { length: number; offset: number | null } | null = null
   let currentKey: { url: string; iv: string | null } | null = null
   let initSegment: MediaPlaylist['initSegment'] = null
@@ -195,6 +197,11 @@ export function parseMediaPlaylist(text: string, baseUrl: string, options: Playl
       continue
     }
 
+    if (line === '#EXT-X-DISCONTINUITY') {
+      pendingDiscontinuity = true
+      continue
+    }
+
     if (line.startsWith('#')) continue
 
     const url = resolve(line, baseUrl, basePrivate)
@@ -214,11 +221,13 @@ export function parseMediaPlaylist(text: string, baseUrl: string, options: Playl
       url,
       byteRange,
       key: currentKey,
-      duration: pendingDuration
+      duration: pendingDuration,
+      ...(pendingDiscontinuity ? { discontinuity: true } : {})
     })
 
     duration += pendingDuration
     pendingDuration = 0
+    pendingDiscontinuity = false
     pendingRange = null
   }
 

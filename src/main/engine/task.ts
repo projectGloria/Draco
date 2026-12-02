@@ -10,7 +10,7 @@ import { logger } from '../log.ts'
 import { clearSparseFlag, preallocate } from './preallocate.ts'
 import { ConnectionRamp, getLearnedHostCap, recordLearnedHostCap } from './ramp.ts'
 import { Segmenter } from './segmenter.ts'
-import { AbortedError, HttpStatusError, NotResumableError, ServerBusyError, runSegment } from './worker.ts'
+import { AbortedError, HttpStatusError, NotResumableError, ServerBusyError, StallTimeoutError, runSegment } from './worker.ts'
 import { isFixedYouTubeResource, preparedYouTubeUrl, youtubeFormatId } from '../youtube-url.ts'
 import { ensureDownloadDirectory } from '../destination-path.ts'
 import { partPathFor } from './workspace.ts'
@@ -757,8 +757,8 @@ export class TaskRunner {
         if (
           this.task.youtube &&
           this.deps.refreshYouTube &&
-          err instanceof HttpStatusError &&
-          [401, 403, 410].includes(err.statusCode)
+          ((err instanceof HttpStatusError && [401, 403, 410].includes(err.statusCode)) ||
+            err instanceof StallTimeoutError)
         ) {
           try {
             if (!this.urlRefreshPromise) {

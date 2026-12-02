@@ -57,13 +57,18 @@ export async function crawlSite(
   const maxResources = Math.min(10_000, options.maxPages * 50)
   const tmpDir = await mkdtemp(join(tmpdir(), 'draco-crawler-'))
 
+  if (blockedByRobots(start, robots)) {
+    throw new Error('Blocked by robots.txt — turn off "Respect robots.txt exclusions" to crawl this page')
+  }
+
   // Breadth-first, one depth at a time. Keeping the frontier as a level rather
   // than a single queue is what makes the fetches inside it safe to run
   // together: every page in a level has the same depth, so none of them can
   // change whether another belongs in it.
   const visited = new Set<string>()
-  let frontier: URL[] = blockedByRobots(start, robots) ? [] : [start]
+  let frontier: URL[] = [start]
   visited.add(withoutHash(start))
+  let startStatus: number | null = null
 
   try {
     for (let depth = 0; depth <= options.maxDepth && frontier.length > 0; depth++) {
@@ -86,7 +91,10 @@ export async function crawlSite(
         }).catch(() => null)
         if (!response) return
         try {
-          if (!response.ok) return
+          if (!response.ok) {
+            if (depth === 0 && startStatus === null) startStatus = response.status
+            return
+          }
           const final = new URL(response.url || canonical)
           if (canonical !== withoutHash(final)) {
             redirectMap.set(canonical, withoutHash(final))
@@ -140,6 +148,21 @@ export async function crawlSite(
     }
 
     if (signal?.aborted) throw new Error('The site crawl was cancelled')
+
+    if (resources.size === 0) {
+      if (startStatus === 403 || startStatus === 429) {
+        throw new Error(`The site refused access (HTTP ${startStatus}) — it may be protected by Cloudflare or anti-bot checks`)
+      }
+      if (startStatus !== null) {
+        throw new Error(`Could not load the starting page (HTTP ${startStatus})`)
+      }
+      throw new Error('Could not load the starting page — no downloadable HTML or assets were returned')
+    }
+
+    if (options.includeAssets) {
+      await discoverSubAssets(resources, start, options, signal, maxResources)
+    }
+
     const paths = new Map([...resources.values()].map((resource) => [resource.url, resource.relativePath]))
     for (const [from, to] of redirectMap) {
       const rel = paths.get(to)
@@ -169,9 +192,107 @@ export function extractLinks(html: string, base: URL): Array<{ url: URL; kind: '
 
   for (const match of html.matchAll(/<a\b[^>]*?\bhref\s*=\s*(["'])(.*?)\1/gi)) add(match[2], 'page')
   for (const match of html.matchAll(/<(?:img|script|source|video|audio|track|embed)\b[^>]*?\bsrc\s*=\s*(["'])(.*?)\1/gi)) add(match[2], 'asset')
+  for (const match of html.matchAll(/<(?:img|source)\b[^>]*?\bsrcset\s*=\s*(["'])(.*?)\1/gi)) {
+    for (const candidate of match[2].split(',')) {
+      const token = candidate.trim().split(/\s+/)[0]
+      if (token) add(token, 'asset')
+    }
+  }
+  for (const match of html.matchAll(/<video\b[^>]*?\bposter\s*=\s*(["'])(.*?)\1/gi)) add(match[2], 'asset')
+  for (const match of html.matchAll(/<meta\b[^>]*?\b(?:property|name)\s*=\s*(["'])(?:og:image|twitter:image)\1[^>]*?\bcontent\s*=\s*(["'])(.*?)\2/gi)) add(match[3], 'asset')
+  for (const match of html.matchAll(/<meta\b[^>]*?\bcontent\s*=\s*(["'])(.*?)\1[^>]*?\b(?:property|name)\s*=\s*(["'])(?:og:image|twitter:image)\3/gi)) add(match[2], 'asset')
   for (const match of html.matchAll(/<link\b[^>]*?\bhref\s*=\s*(["'])(.*?)\1/gi)) add(match[2], 'asset')
   for (const match of html.matchAll(/url\(\s*(["']?)(.*?)\1\s*\)/gi)) add(match[2], 'asset')
   return [...out.values()]
+}
+
+const SUB_ASSET_BYTES_LIMIT = 2 * 1024 * 1024
+const MAX_SUB_ASSET_SCANS = 40
+
+export function extractCssLinks(css: string, base: URL): URL[] {
+  const out = new Map<string, URL>()
+  const add = (raw: string): void => {
+    const trimmed = raw.trim()
+    if (!trimmed || trimmed.startsWith('#') || /^(?:data|javascript|mailto|tel):/i.test(trimmed)) return
+    try {
+      const url = new URL(trimmed, base)
+      if (url.protocol !== 'http:' && url.protocol !== 'https:') return
+      url.hash = ''
+      out.set(url.toString(), url)
+    } catch {}
+  }
+
+  for (const match of css.matchAll(/url\(\s*(["']?)(.*?)\1\s*\)/gi)) add(match[2])
+  for (const match of css.matchAll(/@import\s+(?:url\(\s*)?(["'])(.*?)\1/gi)) add(match[2])
+  return [...out.values()]
+}
+
+export function extractJsAssetLinks(js: string, base: URL, origin: string): URL[] {
+  const out = new Map<string, URL>()
+  const pattern = /(["'])((?:\.\.?\/|\/)[^"'\s<>()\\]{1,180}\.(?:js|mjs|css|png|jpe?g|webp|gif|svg|ico|woff2?|ttf|otf|json|webmanifest|mp4|webm)(?:\?[^"'\s<>()\\]*)?)\1/gi
+  for (const match of js.matchAll(pattern)) {
+    const raw = match[2]
+    try {
+      const url = raw.startsWith('/') ? new URL(raw, origin) : new URL(raw, base)
+      if (url.protocol !== 'http:' && url.protocol !== 'https:') continue
+      url.hash = ''
+      out.set(url.toString(), url)
+    } catch {}
+  }
+  return [...out.values()]
+}
+
+async function discoverSubAssets(
+  resources: Map<string, SiteResource>,
+  start: URL,
+  options: { stayOnHost: boolean },
+  signal: AbortSignal | undefined,
+  maxResources: number
+): Promise<void> {
+  const candidates = [...resources.values()]
+    .filter((r) => {
+      if (r.kind !== 'asset') return false
+      try {
+        const parsed = new URL(r.url)
+        if (parsed.host !== start.host) return false
+        const ext = posix.extname(parsed.pathname).toLowerCase()
+        return ext === '.css' || ext === '.js' || ext === '.mjs'
+      } catch {
+        return false
+      }
+    })
+    .slice(0, MAX_SUB_ASSET_SCANS)
+
+  await mapConcurrent(candidates, PAGE_CONCURRENCY, async (resource) => {
+    if (signal?.aborted || resources.size >= maxResources) return
+    const response = await fetchGuarded(resource.url, {
+      headers: { 'user-agent': 'DracoSiteGrabber/0.1' },
+      signal,
+      timeoutMs: 20_000,
+      pinHost: options.stayOnHost ? start.host : undefined
+    }).catch(() => null)
+    if (!response) return
+    try {
+      if (!response.ok) return
+      const body = await readResponseText(response, SUB_ASSET_BYTES_LIMIT).catch(() => null)
+      if (!body) return
+      const base = new URL(response.url || resource.url)
+      const ext = posix.extname(base.pathname).toLowerCase()
+      const found = ext === '.css' ? extractCssLinks(body, base) : extractJsAssetLinks(body, base, start.origin)
+      for (const linkUrl of found) {
+        if (resources.size >= maxResources) break
+        if (linkUrl.host !== start.host) {
+          if (options.stayOnHost || isPrivateHost(linkUrl.hostname)) continue
+        }
+        const key = withoutHash(linkUrl)
+        if (!resources.has(key)) {
+          resources.set(key, resourceFor(linkUrl, 'asset', start.origin))
+        }
+      }
+    } finally {
+      await response.body?.cancel().catch(() => {})
+    }
+  })
 }
 
 export function resourceFor(url: URL, kind: 'page' | 'asset', primaryOrigin?: string): SiteResource {
@@ -217,6 +338,11 @@ export function rewriteForOffline(
   return html
     .replace(/\b(href|src)\s*=\s*(["'])(.*?)\2/gi, (_whole, name: string, quote: string, value: string) => `${name}=${quote}${local(value)}${quote}`)
     .replace(/url\(\s*(["']?)(.*?)\1\s*\)/gi, (_whole, quote: string, value: string) => `url(${quote}${local(value)}${quote})`)
+    .replace(/<(script|link)\b([^>]*)>/gi, (whole, tag: string, attrs: string) => {
+      if (!/\b(?:src|href)\s*=\s*(["'])\.\.?\//i.test(attrs)) return whole
+      const cleaned = attrs.replace(/\s+\bcrossorigin(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+))?/gi, '')
+      return `<${tag}${cleaned}>`
+    })
 }
 
 

@@ -73,6 +73,7 @@ export function buildExternalPlayerArgs(
   switch (kind) {
     case 'mpv':
       return [
+        '--force-seekable=yes',
         `--force-media-title=${title}`,
         ...(audioUrl ? [`--audio-file=${audioUrl}`] : []),
         videoUrl

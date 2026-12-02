@@ -205,7 +205,7 @@ function Body({ task, onClose }: { task: DownloadTask; onClose(): void }): React
     <>
       <div className="flex-1 min-h-0 overflow-hidden px-5 py-3.5 space-y-3">
         <div className="flex items-center gap-3 min-w-0">
-          <div className="w-[112px] h-[72px] shrink-0 overflow-hidden rounded-lg border border-line bg-white/[0.04] grid place-items-center">
+          <div className="w-[128px] h-[72px] shrink-0 overflow-hidden rounded-lg border border-line bg-white/[0.04] grid place-items-center">
             {thumbnail ? (
               <img src={thumbnail} alt="Download preview" className="w-full h-full object-cover" />
             ) : (

@@ -420,7 +420,9 @@ export class DownloadManager {
     task.dir = normalizeDownloadDirectory(task.dir)
     log.info(`Added task ${task.id} (${task.filename}) - autoStart: ${autoStart}`)
     this.tasks.set(task.id, task)
-    task.status = autoStart ? 'queued' : 'paused'
+    if (task.status !== 'done') {
+      task.status = autoStart ? 'queued' : 'paused'
+    }
     this.emitTasks()
     this.schedule()
     return task

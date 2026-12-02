@@ -1,6 +1,8 @@
 const statusEl = document.getElementById('status')
 const statusDot = document.getElementById('status-dot')
 const pausedInput = document.getElementById('paused')
+const grabButton = document.getElementById('grab-page')
+const grabNote = document.getElementById('grab-note')
 const channelButton = document.getElementById('channel')
 const videoButton = document.getElementById('video')
 const channelNote = document.getElementById('channel-note')
@@ -25,6 +27,11 @@ function renderState(next) {
   videoButton.classList.toggle('selected', state.excludedVideo)
   videoNote.textContent = state.videoId ? (state.excludedVideo ? 'This video is currently hidden' : 'Allow or hide this video') : 'Not available on this page'
   const unavailable = !state.active
+  const canGrab = state.running && !state.paused && Boolean(tab?.url && /^https?:\/\//i.test(tab.url))
+  grabButton.disabled = !canGrab
+  grabNote.textContent = canGrab
+    ? 'Save this loaded page and its assets in Draco'
+    : state.paused ? 'Resume Draco to grab this page' : !state.running ? 'Start Draco to grab this page' : 'Open a web page to grab'
   urlInput.disabled = unavailable
   form.querySelector('button').disabled = unavailable
   for (const row of mediaEl.querySelectorAll('button')) row.disabled = unavailable
@@ -72,6 +79,24 @@ async function toggleExclusion(kind) {
 }
 channelButton.addEventListener('click', () => void toggleExclusion('channel'))
 videoButton.addEventListener('click', () => void toggleExclusion('video'))
+
+grabButton.addEventListener('click', async () => {
+  if (!tab?.id || grabButton.disabled) return
+  grabButton.disabled = true
+  grabButton.textContent = 'Grabbing…'
+  const result = await chrome.runtime.sendMessage({ type: 'draco:grab-page', tabId: tab.id })
+  if (result?.ok) {
+    grabButton.textContent = 'Saved'
+    grabNote.textContent = result.queued ? `${result.queued} resources sent to Draco` : 'Page sent to Draco'
+  } else {
+    grabButton.textContent = 'Error'
+    grabNote.textContent = result?.error || 'Could not grab this page'
+  }
+  setTimeout(() => {
+    grabButton.textContent = 'Grab'
+    if (state) renderState(state)
+  }, 2000)
+})
 
 form.addEventListener('submit', async (event) => {
   event.preventDefault()

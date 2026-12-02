@@ -1643,6 +1643,42 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         return
       }
 
+      case 'draco:grab-page': {
+        if (!(await stateForTab(messageTab)).active) {
+          sendResponse({ ok: false, error: 'Draco is unavailable' })
+          return
+        }
+        if (!messageTab?.id || !/^https?:\/\//i.test(messageTab.url ?? '')) {
+          sendResponse({ ok: false, error: 'Open an HTTP(S) page to grab' })
+          return
+        }
+        const [execResult] = await chrome.scripting.executeScript({
+          target: { tabId: messageTab.id },
+          func: () => ({
+            url: location.href,
+            title: document.title || '',
+            html: '<!doctype html>\n' + document.documentElement.outerHTML
+          })
+        })
+        const snapshot = execResult?.result
+        if (!snapshot?.html || !snapshot?.url) {
+          sendResponse({ ok: false, error: 'Could not read page HTML' })
+          return
+        }
+        const cookie = await cookieHeaderFor(snapshot.url, { tab: messageTab })
+        const reply = await callHost({
+          type: 'grabPage',
+          requestId: newRequestId(),
+          pageUrl: snapshot.url,
+          pageTitle: snapshot.title,
+          html: snapshot.html,
+          cookie,
+          userAgent: navigator.userAgent
+        })
+        sendResponse(reply ?? { ok: false, error: 'No response from Draco' })
+        return
+      }
+
       case 'draco:status': {
         const state = await stateForTab(messageTab, true)
         sendResponse({ ok: state.running, ...state })

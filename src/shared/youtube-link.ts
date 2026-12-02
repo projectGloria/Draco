@@ -145,14 +145,18 @@ const VIDEO_ID = /^[A-Za-z0-9_-]{11}$/
 /**
  * The poster image for a video id or watch URL.
  *
- * `hqdefault` rather than `maxresdefault`: every video has one. maxres exists
- * only for uploads above 720p, and YouTube answers a missing one with an HTML
- * 404 page, which means a broken preview on exactly the older videos a person
- * is most likely to be looking through a playlist for.
+ * `mqdefault` (320x180) rather than `hqdefault` (4:3 with baked-in black
+ * letterbox bars) or `maxresdefault` (missing on older/<720p uploads).
  */
 export function youtubeThumbnailUrl(value: unknown): string | null {
   const id = videoIdOf(value)
-  return id ? `https://i.ytimg.com/vi/${id}/hqdefault.jpg` : null
+  return id ? `https://i.ytimg.com/vi/${id}/mqdefault.jpg` : null
+}
+
+/** Short canonical share link (`https://youtu.be/<id>`) for a YouTube URL or id. */
+export function shortYouTubeUrl(value: unknown): string | null {
+  const id = videoIdOf(value)
+  return id ? `https://youtu.be/${id}` : null
 }
 
 /**

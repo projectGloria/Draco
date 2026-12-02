@@ -24,6 +24,14 @@ export class AbortedError extends Error {
   }
 }
 
+/** Raised when a connection stalls mid-transfer without delivering bytes. */
+export class StallTimeoutError extends Error {
+  constructor(message = 'Download stalled') {
+    super(message)
+    this.name = 'StallTimeoutError'
+  }
+}
+
 /** Raised when resuming is impossible and the task has to start over. */
 export class NotResumableError extends Error {
   constructor(message: string) {
@@ -133,16 +141,19 @@ const GOOGLE_VIDEO_CHUNK_SIZE = 10 * 1024 * 1024
 export async function runSegment(seg: Segment, ctx: SegmentContext): Promise<void> {
   let attempt = 0
   let lastPosition = seg.position
+  let lastWasStall = false
 
   for (;;) {
     if (ctx.signal.aborted) throw new AbortedError()
 
     try {
-      await attemptSegment(seg, ctx)
+      await attemptSegment(seg, ctx, lastWasStall)
       return
     } catch (err) {
       if (err instanceof AbortedError || ctx.signal.aborted) throw new AbortedError()
       if (err instanceof NotResumableError) throw err
+
+      lastWasStall = err instanceof StallTimeoutError
 
       // Retrying would only spend the budget that is already gone, five times
       // over. The task stops and the manager restarts it when the window turns.
@@ -184,71 +195,92 @@ export async function runSegment(seg: Segment, ctx: SegmentContext): Promise<voi
   }
 }
 
-async function attemptSegment(seg: Segment, ctx: SegmentContext): Promise<void> {
+async function attemptSegment(seg: Segment, ctx: SegmentContext, forceCloseConnection = false): Promise<void> {
   const isGoogleVideo = isGoogleVideoUrl(ctx.url)
+  const stallMs = Math.max(5000, Math.min(ctx.timeoutMs, 25_000))
 
   while (seg.end < 0 ? true : Segmenter.remaining(seg) > 0) {
     if (ctx.signal.aborted) throw new AbortedError()
 
-    const openEnded = seg.end < 0
-    const requestedStart = seg.position
-    let requestedEnd = seg.end
-    if (ctx.useRanges === false && !ctx.sequentialRanges && requestedStart > 0) {
-      throw new NotResumableError('Server does not support resuming a partial download')
+    const sliceController = new AbortController()
+    const onParentAbort = (): void => sliceController.abort()
+    ctx.signal.addEventListener('abort', onParentAbort, { once: true })
+
+    let stallTimer: ReturnType<typeof setTimeout> | null = null
+    let stalled = false
+    const resetWatchdog = (): void => {
+      if (stallTimer) clearTimeout(stallTimer)
+      stallTimer = setTimeout(() => {
+        stalled = true
+        sliceController.abort()
+      }, stallMs)
     }
 
-    if ((isGoogleVideo && ctx.useRanges !== false) || ctx.sequentialRanges) {
-      const maxSliceEnd = requestedStart + GOOGLE_VIDEO_CHUNK_SIZE - 1
-      if (requestedEnd >= 0) {
-        requestedEnd = Math.min(requestedEnd, maxSliceEnd)
-      } else if (ctx.expectedSize !== null) {
-        requestedEnd = Math.min(ctx.expectedSize - 1, maxSliceEnd)
-      } else {
-        requestedEnd = maxSliceEnd
+    try {
+      const openEnded = seg.end < 0
+      const requestedStart = seg.position
+      let requestedEnd = seg.end
+      if (ctx.useRanges === false && !ctx.sequentialRanges && requestedStart > 0) {
+        throw new NotResumableError('Server does not support resuming a partial download')
       }
-    }
 
-    const range = requestedEnd < 0 ? `bytes=${requestedStart}-` : `bytes=${requestedStart}-${requestedEnd}`
-
-    const send = async (): Promise<Awaited<ReturnType<typeof requestGuarded>>> => {
-      const headers: Record<string, string> = { ...ctx.headers }
-      // Captured browser headers must not reintroduce a range on a plain GET.
-      for (const key of Object.keys(headers)) {
-        if (key.toLowerCase() === 'range') delete headers[key]
-      }
-      if (ctx.useRanges !== false || ctx.sequentialRanges || (ctx.requestFullRange && requestedStart === 0 &&
-          ctx.expectedSize !== null && requestedEnd + 1 === ctx.expectedSize)) {
-        headers.range = range
-        if (ctx.expectedEtag?.startsWith('"') && ctx.expectedEtag.endsWith('"')) {
-          headers['if-range'] = ctx.expectedEtag
+      if ((isGoogleVideo && ctx.useRanges !== false) || ctx.sequentialRanges) {
+        const maxSliceEnd = requestedStart + GOOGLE_VIDEO_CHUNK_SIZE - 1
+        if (requestedEnd >= 0) {
+          requestedEnd = Math.min(requestedEnd, maxSliceEnd)
+        } else if (ctx.expectedSize !== null) {
+          requestedEnd = Math.min(ctx.expectedSize - 1, maxSliceEnd)
+        } else {
+          requestedEnd = maxSliceEnd
         }
       }
-      return requestGuarded(ctx.url, {
-        method: 'GET',
-        headers,
-        timeoutMs: ctx.timeoutMs,
-        signal: ctx.signal,
-        // A redirected destination may be the host that challenged during the
-        // probe. Rebuild its header at that hop; never carry source credentials.
-        headersForHop: (url, base) => {
-          const authorization = ctx.auth?.headerFor(url.href, 'GET')
-          return authorization ? { ...base, authorization } : base
+
+      const range = requestedEnd < 0 ? `bytes=${requestedStart}-` : `bytes=${requestedStart}-${requestedEnd}`
+
+      const send = async (): Promise<Awaited<ReturnType<typeof requestGuarded>>> => {
+        const headers: Record<string, string> = { ...ctx.headers }
+        // Captured browser headers must not reintroduce a range on a plain GET.
+        for (const key of Object.keys(headers)) {
+          if (key.toLowerCase() === 'range') delete headers[key]
         }
-      })
-    }
+        if (forceCloseConnection) {
+          headers.connection = 'close'
+        }
+        if (ctx.useRanges !== false || ctx.sequentialRanges || (ctx.requestFullRange && requestedStart === 0 &&
+            ctx.expectedSize !== null && requestedEnd + 1 === ctx.expectedSize)) {
+          headers.range = range
+          if (ctx.expectedEtag?.startsWith('"') && ctx.expectedEtag.endsWith('"')) {
+            headers['if-range'] = ctx.expectedEtag
+          }
+        }
+        return requestGuarded(ctx.url, {
+          method: 'GET',
+          headers,
+          timeoutMs: ctx.timeoutMs,
+          signal: sliceController.signal,
+          // A redirected destination may be the host that challenged during the
+          // probe. Rebuild its header at that hop; never carry source credentials.
+          headersForHop: (url, base) => {
+            const authorization = ctx.auth?.headerFor(url.href, 'GET')
+            return authorization ? { ...base, authorization } : base
+          }
+        })
+      }
 
-    let sent = await send()
-    let res = sent.response
+      resetWatchdog()
+      let sent = await send()
+      let res = sent.response
 
-    // A 401 that names a challenge is a server saying who it wants to hear from,
-    // not a signed URL that expired. `challenged` answers false when there is no
-    // password for it, or when this exact nonce has already been refused - so a
-    // wrong password fails once rather than being retried until the account locks.
-    if (res.statusCode === 401 && ctx.auth?.challenged(sent.finalUrl, res.headers['www-authenticate'])) {
-      discardRequestBody(res.body)
-      sent = await send()
-      res = sent.response
-    }
+      // A 401 that names a challenge is a server saying who it wants to hear from,
+      // not a signed URL that expired. `challenged` answers false when there is no
+      // password for it, or when this exact nonce has already been refused - so a
+      // wrong password fails once rather than being retried until the account locks.
+      if (res.statusCode === 401 && ctx.auth?.challenged(sent.finalUrl, res.headers['www-authenticate'])) {
+        discardRequestBody(res.body)
+        resetWatchdog()
+        sent = await send()
+        res = sent.response
+      }
 
     // A non-resumable server is allowed to return the complete file for the
     // initial single-connection request. What is unsafe is a 200 that ignores a
@@ -378,10 +410,16 @@ async function attemptSegment(seg: Segment, ctx: SegmentContext): Promise<void> 
 
     try {
       for (;;) {
-        if (ctx.signal.aborted) throw new AbortedError()
+        if (sliceController.signal.aborted) {
+          if (stalled && !ctx.signal.aborted) {
+            throw new StallTimeoutError(`Download stalled for ${Math.round(stallMs / 1000)}s`)
+          }
+          throw new AbortedError()
+        }
 
         const { done, value } = await reader.read()
         if (done) break
+        resetWatchdog()
 
         const buf = value as Uint8Array
         sliceBytesRead += buf.length
@@ -436,6 +474,15 @@ async function attemptSegment(seg: Segment, ctx: SegmentContext): Promise<void> 
           `Connection closed with ${Segmenter.remaining(seg)} bytes of the range outstanding`
         )
       }
+    }
+    } catch (err) {
+      if (stalled && !ctx.signal.aborted) {
+        throw new StallTimeoutError(`Download stalled for ${Math.round(stallMs / 1000)}s`)
+      }
+      throw err
+    } finally {
+      if (stallTimer) clearTimeout(stallTimer)
+      ctx.signal.removeEventListener('abort', onParentAbort)
     }
   }
 

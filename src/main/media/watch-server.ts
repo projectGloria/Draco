@@ -22,6 +22,8 @@ export interface ByteSource {
   totalSize(): Promise<number | null>
   availableBytesAt(offset: number, prioritize: boolean): Promise<number>
   mimeType(): string
+  canPrioritize?(): boolean
+  contiguousFromStart?(): Promise<number>
 }
 
 function parseHttpRange(rangeHeader: string | null, totalSize: number): { start: number; end: number } | null {
@@ -124,6 +126,9 @@ export function createTaskByteSource(
       },
       mimeType(): string {
         return mimeTypeForMediaFilename(targetRelPath, task.mimeType)
+      },
+      canPrioritize(): boolean {
+        return true
       }
     }
   }
@@ -206,7 +211,20 @@ export function createTaskByteSource(
         return 0
       },
       mimeType(): string {
-        return isAudio ? 'audio/mp4' : mimeTypeForMediaFilename(task.filename, task.mimeType)
+        if (isAudio) {
+          const itag = task.youtube?.audioFormatId ?? ''
+          if (['249', '250', '251'].includes(itag)) return 'audio/webm'
+          return 'audio/mp4'
+        }
+        return childFilename.toLowerCase().endsWith('.mp4')
+          ? 'video/mp4'
+          : mimeTypeForMediaFilename(task.filename, task.mimeType)
+      },
+      canPrioritize(): boolean {
+        return Boolean(manager.get(taskId)?.resumable)
+      },
+      contiguousFromStart(): Promise<number> {
+        return this.availableBytesAt(0, false)
       }
     }
   }
@@ -266,6 +284,12 @@ export function createTaskByteSource(
     },
     mimeType(): string {
       return mimeTypeForMediaFilename(task.filename, task.mimeType)
+    },
+    canPrioritize(): boolean {
+      return Boolean(manager.get(taskId)?.resumable)
+    },
+    contiguousFromStart(): Promise<number> {
+      return this.availableBytesAt(0, false)
     }
   }
 }
@@ -310,6 +334,22 @@ export async function serveByteSourceResponse(
   const start = parsedRange ? parsedRange.start : 0
   const end = parsedRange ? parsedRange.end : totalSize - 1
   const contentLength = end - start + 1
+
+  // Non-resumable sequential streams (e.g. YouTube) cannot jump ahead on demand.
+  // If the player probes far past the downloaded prefix (e.g. tail Cues/moov),
+  // return immediately instead of stalling the player for 45 seconds.
+  if (source.canPrioritize && !source.canPrioritize() && isDownloadActive()) {
+    const initialAvail = await source.availableBytesAt(start, false)
+    if (initialAvail <= 0) {
+      const frontier = (await source.contiguousFromStart?.()) ?? 0
+      if (start > frontier + 1024 * 1024) {
+        return new Response('Requested offset not yet downloaded', {
+          status: 416,
+          headers: { 'Content-Range': `bytes */${totalSize}` }
+        })
+      }
+    }
+  }
 
   const headers: Record<string, string> = {
     'Accept-Ranges': 'bytes',

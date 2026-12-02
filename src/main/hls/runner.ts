@@ -177,39 +177,55 @@ export class HlsRunner implements Runner {
   }
 
   /*
-   * The concat lists ffmpeg reads the pieces through. They live inside the
+   * The local HLS playlists ffmpeg reads the pieces through. They live inside the
    * parts directory, which is removed wholesale on success and on a restart, so
    * they need no cleanup of their own.
    */
   private get videoListPath(): string {
-    return join(this.partsDir, '.video.concat')
+    return join(this.partsDir, '.video.m3u8')
   }
 
   private audioListPath(index: number): string {
-    return join(this.partsDir, `.audio${index === 0 ? '' : `.${index}`}.concat`)
+    return join(this.partsDir, `.audio${index === 0 ? '' : `.${index}`}.m3u8`)
   }
 
   /**
-   * Writes one track's pieces as an ffmpeg concat list and returns their total
-   * size, which is the figure the finished file's progress is measured against.
+   * Writes one track's pieces as a local VOD HLS playlist and returns their
+   * total size, which is the figure the finished file's progress is measured
+   * against.
    *
-   * Paths are absolute and single-quoted, with `'` escaped the way the concat
-   * demuxer requires. They are Draco's own filenames in Draco's own workspace -
-   * `piecePath` builds them from a zero-padded index - so nothing a server
-   * chose ever reaches this file.
+   * Feeding ffmpeg a local `.m3u8` instead of `-f concat` keeps continuous
+   * MPEG-TS PCR/PTS/DTS timestamps and `#EXT-X-DISCONTINUITY` boundaries intact,
+   * preventing progressive A/V desync across hundreds of segments.
    */
-  private async writeConcatList(track: ResolvedTrack, listPath: string): Promise<number> {
+  private async writeLocalPlaylist(track: ResolvedTrack, listPath: string): Promise<number> {
     const paths: string[] = []
-    if (track.initSegment) paths.push(this.initPath(track.id))
+    const pieceNames: string[] = []
     for (let index = 0; index < track.segments.length; index++) {
       paths.push(this.piecePath(track.id, index))
+      pieceNames.push(`${track.id}_${String(index).padStart(6, '0')}.part`)
     }
 
     const sizes = await mapConcurrent(paths, FILE_SCAN_CONCURRENCY, async (path) =>
       (await stat(path).catch(() => null))?.size ?? 0
     )
 
-    const lines = paths.map((path) => `file '${path.replace(/'/g, "'\\''")}'`)
+    const maxDuration = track.segments.reduce((max, seg) => Math.max(max, seg.duration > 0 ? seg.duration : 1), 1)
+    const lines: string[] = [
+      '#EXTM3U',
+      '#EXT-X-VERSION:3',
+      `#EXT-X-TARGETDURATION:${Math.max(1, Math.ceil(maxDuration))}`,
+      `#EXT-X-MEDIA-SEQUENCE:${track.mediaSequence}`,
+      '#EXT-X-PLAYLIST-TYPE:VOD'
+    ]
+    for (let index = 0; index < track.segments.length; index++) {
+      const seg = track.segments[index]
+      if (seg.discontinuity) lines.push('#EXT-X-DISCONTINUITY')
+      const dur = seg.duration > 0 ? seg.duration : 1
+      lines.push(`#EXTINF:${dur.toFixed(6)},`)
+      lines.push(pieceNames[index])
+    }
+    lines.push('#EXT-X-ENDLIST')
     await writeFile(listPath, lines.join('\n') + '\n', 'utf8')
 
     return sizes.reduce((total, size) => total + size, 0)
@@ -1001,7 +1017,7 @@ export class HlsRunner implements Runner {
       // header followed by the fragment bytes in one input.
       totalBytes += track.initSegment
         ? await this.joinFragmentedTrack(track, track.role === 'video' ? this.joinedVideoPath : this.joinedAudioPath(index))
-        : await this.writeConcatList(track, track.role === 'video' ? this.videoListPath : this.audioListPath(index))
+        : await this.writeLocalPlaylist(track, track.role === 'video' ? this.videoListPath : this.audioListPath(index))
     }
 
     this.received = totalBytes
@@ -1098,10 +1114,10 @@ export class HlsRunner implements Runner {
       await mux({
         ffmpegPath,
         inputPath: video.initSegment ? this.joinedVideoPath : this.videoListPath,
-        inputIsConcatList: !video.initSegment,
+        inputIsHlsPlaylist: !video.initSegment,
         audioInputs: audioTracks.map((track, index) => ({
           path: track.initSegment ? this.joinedAudioPath(index) : this.audioListPath(index),
-          concatList: !track.initSegment,
+          hlsPlaylist: !track.initSegment,
           language: track.language,
           title: track.label,
           isDefault: track.isDefault
@@ -1268,7 +1284,8 @@ function buildPlaylistIdentity(tracks: ResolvedTrack[]): string {
       url: segment.url,
       byteRange: segment.byteRange,
       key: segment.key,
-      duration: segment.duration
+      duration: segment.duration,
+      discontinuity: Boolean(segment.discontinuity)
     }))
   }))
   return createHash('sha256').update(JSON.stringify(canonical), 'utf8').digest('hex')

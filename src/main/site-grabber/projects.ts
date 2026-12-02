@@ -2,10 +2,10 @@ import { randomUUID } from 'node:crypto'
 import { basename, dirname, join } from 'node:path'
 import { mkdir, writeFile, readFile, rm } from 'node:fs/promises'
 import type { SiteGrabOptions, SiteGrabProject, SiteGrabResult } from '../../shared/types.ts'
-import { createTask, validateUrl } from '../engine/create.ts'
+import { createTask, isPrivateHost, validateUrl } from '../engine/create.ts'
 import type { DownloadManager } from '../engine/manager.ts'
 import { sanitizeFilename } from '../engine/naming.ts'
-import { crawlSite, rewriteForOffline } from './crawler.ts'
+import { crawlSite, extractLinks, resourceFor, rewriteForOffline } from './crawler.ts'
 
 const SCHEDULE_TICK_MS = 5 * 60_000
 
@@ -54,7 +54,7 @@ export class SiteProjectManager {
       id: randomUUID(),
       name: parsed.hostname,
       options: normalizeOptions({ ...options, startUrl }),
-      rootDir: join(this.deps.downloadDir(), sanitizeFilename(parsed.hostname, 'site')),
+      rootDir: join(this.deps.downloadDir(), 'Sites', sanitizeFilename(parsed.hostname, 'site')),
       knownUrls: [],
       createdAt: Date.now(),
       lastRunAt: null,
@@ -62,7 +62,129 @@ export class SiteProjectManager {
     }
     this.projects.push(project)
     await this.persist()
-    return this.run(project.id)
+    try {
+      return await this.run(project.id)
+    } catch (error) {
+      if (project.knownUrls.length === 0) {
+        this.projects = this.projects.filter((candidate) => candidate.id !== project.id)
+        await this.persist().catch(() => {})
+      }
+      throw error
+    }
+  }
+
+  /**
+   * Saves a browser-captured DOM snapshot (plus its discovered assets) as a
+   * cloned site project without re-crawling the starting URL from Node.
+   */
+  async createFromSnapshot(input: {
+    pageUrl: string
+    pageTitle?: string
+    html: string
+    cookie?: string
+    userAgent?: string
+  }): Promise<SiteGrabResult> {
+    const startUrl = validateUrl(input.pageUrl)
+    const parsed = new URL(startUrl)
+    const project: SiteGrabProject = {
+      id: randomUUID(),
+      name: parsed.hostname,
+      options: normalizeOptions({
+        startUrl,
+        maxDepth: 0,
+        maxPages: 1,
+        includeAssets: true,
+        stayOnHost: false,
+        respectRobots: false,
+        autoStart: true
+      }),
+      rootDir: join(this.deps.downloadDir(), 'Sites', sanitizeFilename(parsed.hostname, 'site')),
+      knownUrls: [],
+      createdAt: Date.now(),
+      lastRunAt: null,
+      lastError: null
+    }
+    this.projects.push(project)
+    await this.persist()
+
+    const groupId = `site:${project.id}`
+    const groupName = `${project.name} - cloned`
+    const pageResource = resourceFor(parsed, 'page', parsed.origin)
+    const startPrivate = isPrivateHost(parsed.hostname)
+
+    const seenAssets = new Set<string>()
+    const assets: ReturnType<typeof resourceFor>[] = []
+    for (const link of extractLinks(input.html, parsed)) {
+      if (link.kind !== 'asset') continue
+      if (!startPrivate && isPrivateHost(link.url.hostname)) continue
+      const res = resourceFor(link.url, 'asset', parsed.origin)
+      if (seenAssets.has(res.url)) continue
+      seenAssets.add(res.url)
+      assets.push(res)
+      if (assets.length >= 500) break
+    }
+
+    const paths = new Map<string, string>([
+      [pageResource.url, pageResource.relativePath],
+      ...assets.map((asset) => [asset.url, asset.relativePath] as const)
+    ])
+
+    const target = join(project.rootDir, pageResource.relativePath)
+    await mkdir(dirname(target), { recursive: true })
+    const rewritten = rewriteForOffline(input.html, parsed, pageResource.relativePath, paths)
+    await writeFile(target, rewritten, 'utf8')
+    const pageBytes = Buffer.byteLength(rewritten, 'utf8')
+
+    const pageTask = createTask({
+      url: pageResource.url,
+      sourceUrl: startUrl,
+      groupId,
+      groupName,
+      dir: join(project.rootDir, dirname(pageResource.relativePath)),
+      dirLocked: true,
+      filename: basename(pageResource.relativePath),
+      description: `Site project: ${project.name}`
+    })
+    pageTask.status = 'done'
+    pageTask.size = pageBytes
+    pageTask.received = pageBytes
+    pageTask.completedAt = Date.now()
+    this.deps.manager.add(pageTask, false)
+
+    const ids: string[] = []
+    for (const asset of assets) {
+      const sameOrigin = new URL(asset.url).origin === parsed.origin
+      const task = createTask({
+        url: asset.url,
+        sourceUrl: startUrl,
+        groupId,
+        groupName,
+        dir: join(project.rootDir, dirname(asset.relativePath)),
+        dirLocked: true,
+        filename: basename(asset.relativePath),
+        description: `Site project: ${project.name}`,
+        headers: {
+          referer: startUrl,
+          ...(input.userAgent ? { userAgent: input.userAgent } : {}),
+          ...(sameOrigin && input.cookie ? { cookie: input.cookie } : {})
+        }
+      })
+      this.deps.manager.add(task, false)
+      ids.push(task.id)
+    }
+
+    project.knownUrls = [pageResource.url, ...assets.map((a) => a.url)].slice(-10_000)
+    project.lastRunAt = Date.now()
+    project.lastError = null
+    await this.persist()
+    if (ids.length > 0) this.deps.manager.start(ids)
+
+    return {
+      discovered: 1 + assets.length,
+      added: 1 + assets.length,
+      rootDir: project.rootDir,
+      projectId: project.id
+    }
   }
 
   async run(id: string): Promise<SiteGrabResult> {
@@ -76,7 +198,11 @@ export class SiteProjectManager {
       const { resources, paths, tmpDir } = await crawlSite(project.options, controller.signal)
       const known = new Set(project.knownUrls)
       const fresh = resources.filter((resource) => !known.has(resource.url))
+      const freshSet = new Set(fresh.map((resource) => resource.url))
+      const groupId = `site:${project.id}`
+      const groupName = `${project.name} - cloned`
       const ids: string[] = []
+      const pageSizes = new Map<string, number>()
       try {
         // Pages were already fetched for discovery. Write those bytes directly
         // after the crawler rewrites known links to local relative paths; fetching
@@ -90,6 +216,7 @@ export class SiteProjectManager {
             const html = await readFile(resource.tmpFile, 'utf8')
             const rewritten = rewriteForOffline(html, new URL(resource.url), resource.relativePath, paths)
             await writeFile(target, rewritten, 'utf8')
+            pageSizes.set(resource.url, Buffer.byteLength(rewritten, 'utf8'))
             await rm(resource.tmpFile).catch(() => {})
           }
         }
@@ -97,11 +224,34 @@ export class SiteProjectManager {
         await rm(tmpDir, { recursive: true, force: true }).catch(() => {})
       }
 
+      for (const resource of fresh.filter((candidate) => candidate.kind === 'page' && freshSet.has(candidate.url))) {
+        const bytes = pageSizes.get(resource.url) ?? 0
+        const task = createTask({
+          url: resource.url,
+          sourceUrl: project.options.startUrl,
+          groupId,
+          groupName,
+          dir: join(project.rootDir, dirname(resource.relativePath)),
+          dirLocked: true,
+          filename: basename(resource.relativePath),
+          description: `Site project: ${project.name}`
+        })
+        task.status = 'done'
+        task.size = bytes
+        task.received = bytes
+        task.completedAt = Date.now()
+        this.deps.manager.add(task, false)
+      }
+
       for (const resource of fresh.filter((candidate) => candidate.kind === 'asset')) {
         if (controller.signal.aborted) throw new Error('The site crawl was cancelled')
         const task = createTask({
           url: resource.url,
+          sourceUrl: project.options.startUrl,
+          groupId,
+          groupName,
           dir: join(project.rootDir, dirname(resource.relativePath)),
+          dirLocked: true,
           filename: basename(resource.relativePath),
           description: `Site project: ${project.name}`
         })

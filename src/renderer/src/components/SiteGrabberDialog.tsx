@@ -12,7 +12,7 @@ export default function SiteGrabberDialog({ onClose }: { onClose(): void }): Rea
   const [includeAssets, setIncludeAssets] = useState(true)
   const [stayOnHost, setStayOnHost] = useState(true)
   const [respectRobots, setRespectRobots] = useState(true)
-  const [autoStart, setAutoStart] = useState(false)
+  const [autoStart, setAutoStart] = useState(true)
   const [scheduleHours, setScheduleHours] = useState(0)
   const [busy, setBusy] = useState(false)
   const [projects, setProjects] = useState<SiteGrabProject[]>([])
