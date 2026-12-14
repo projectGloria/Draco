@@ -665,7 +665,6 @@ function finish(): void {
   // torrent or a magnet link rather than by the user.
   const shellTargets = shellTargetsFromArgv(process.argv)
 
-  closeSplash()
   // A handoff that arrived during startup is what caused this launch in the
   // first place; the window must not open minimised on top of it. The same
   // goes for a torrent the shell handed us.
@@ -674,6 +673,9 @@ function finish(): void {
     ctx.pendingHandoffs.every((request) => restoredHandoffsAwaitingStatus.has(request.id)) &&
     shellTargets.length === 0
   )
+  // Only after the main window exists: destroying the splash fires
+  // `window-all-closed` synchronously, which quits when no main window exists.
+  closeSplash()
   createTray({
     onShow: showMainWindow,
     onPauseAll: () => void ctx!.manager.pauseAll(true),
