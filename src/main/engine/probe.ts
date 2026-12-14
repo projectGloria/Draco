@@ -157,18 +157,21 @@ export async function probeUrl(url: string, options: ProbeOptions = {}): Promise
       headers,
       signal: options.signal
     })
-
-    if (head.ok) {
-      finalUrl = head.url || finalUrl
-      const len = head.headers.get('content-length')
-      if (len && /^\d+$/.test(len)) {
-        const parsed = Number(len)
-        if (Number.isSafeInteger(parsed)) size = parsed
+    try {
+      if (head.ok) {
+        finalUrl = head.url || finalUrl
+        const len = head.headers.get('content-length')
+        if (len && /^\d+$/.test(len)) {
+          const parsed = Number(len)
+          if (Number.isSafeInteger(parsed)) size = parsed
+        }
+        etag = head.headers.get('etag')
+        lastModified = head.headers.get('last-modified')
+        mimeType = head.headers.get('content-type')
+        disposition = head.headers.get('content-disposition')
       }
-      etag = head.headers.get('etag')
-      lastModified = head.headers.get('last-modified')
-      mimeType = head.headers.get('content-type')
-      disposition = head.headers.get('content-disposition')
+    } finally {
+      await head.body?.cancel().catch(() => {})
     }
   } catch {
     // Servers that 405 a HEAD, or hang up on it, are common enough that this is
@@ -380,6 +383,9 @@ async function probeTorrent(url: string, options: ProbeOptions): Promise<ProbeRe
     setProbeCache(cacheKey, { result, expiresAt: Date.now() + 5 * 60_000 })
     return result
   } finally {
+    // Keep a no-op error listener so late tracker/socket errors emitted during
+    // async destroy never surface as uncaught ERR_UNHANDLED_ERROR.
+    client.on('error', () => {})
     client.destroy()
   }
 }

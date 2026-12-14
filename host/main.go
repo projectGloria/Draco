@@ -293,6 +293,9 @@ func (c *connection) read() ([]byte, error) {
 		}
 		return res.body, res.err
 	case <-time.After(replyBudget):
+		// Cancel the pending synchronous ReadFile before closing the pipe handle
+		// so CloseHandle cannot hang and the reader goroutine exits immediately.
+		_, _, _ = procCancelIoEx.Call(p.Fd(), 0)
 		c.close()
 		return nil, errors.New("timeout waiting for reply from Draco")
 	}
@@ -314,15 +317,15 @@ func (c *connection) dialLocked() error {
 	}
 
 	expected, expectErr := expectedAppPath()
+	if expectErr != nil || expected == "" {
+		pipe.Close()
+		logf("could not determine expected app path; refusing unverified pipe: %v", expectErr)
+		return fmt.Errorf("could not verify Draco executable path: %w", expectErr)
+	}
 	if err := verifyPipeServer(pipe, expected); err != nil {
 		pipe.Close()
 		logf("pipe server verification failed: %v", err)
 		return err
-	} else if expectErr != nil {
-		// Without a known app path there is nothing to compare the server image
-		// against. The secret still guards the channel, so continue rather than
-		// break the portable fallback.
-		logf("could not determine the expected app path; skipped server image check: %v", expectErr)
 	}
 
 	if err := greetPipe(pipe); err != nil {
@@ -361,6 +364,7 @@ var (
 	procOpenProcess                 = kernel32.NewProc("OpenProcess")
 	procQueryFullProcessImageNameW  = kernel32.NewProc("QueryFullProcessImageNameW")
 	procCloseHandle                 = kernel32.NewProc("CloseHandle")
+	procCancelIoEx                  = kernel32.NewProc("CancelIoEx")
 )
 
 const processQueryLimitedInformation = 0x1000

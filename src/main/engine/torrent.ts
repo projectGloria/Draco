@@ -108,6 +108,7 @@ export class TorrentRunner implements Runner {
   private torrent: Torrent | null = null
   private controller = new AbortController()
   private cleanupPromise: Promise<void> | null = null
+  private completionPromise: Promise<void> | null = null
   private carried: TransferCarry = NO_CARRY
 
   public readonly task: DownloadTask
@@ -240,11 +241,11 @@ export class TorrentRunner implements Runner {
       this.task.received = this.selectedDownloaded()
       this.task.detail = this.torrent.wires.length > 0 ? null : 'Metadata ready · waiting for peers…'
       this.updateTorrentInfo(true)
-      if (this.selectedComplete()) void this.complete()
+      if (this.selectedComplete()) this.triggerComplete()
       else this.context.onUpdate(this.task)
     })
 
-    this.torrent.on('done', () => { void this.complete() })
+    this.torrent.on('done', () => { this.triggerComplete() })
     // Idempotent on purpose. `onUpdate` is a full task-list broadcast plus a
     // persist, and a torrent finding eighty peers fires this eighty times in a
     // few seconds - seventy-nine of which had nothing left to say, because the
@@ -275,7 +276,9 @@ export class TorrentRunner implements Runner {
   }
 
   async pause(): Promise<void> {
+    this.controller.abort()
     if (!this.running) {
+      await this.completionPromise
       await this.cleanupPromise
       return
     }
@@ -529,8 +532,15 @@ export class TorrentRunner implements Runner {
     this.task.torrentInfo = torrentInfoOf(this.torrent, this.task.selectedFiles)
   }
 
+  private triggerComplete(): void {
+    if (this.completionPromise) return
+    this.completionPromise = this.complete().finally(() => {
+      this.completionPromise = null
+    })
+  }
+
   private async complete(): Promise<void> {
-    if (!this.running || !this.torrent) return
+    if (!this.running || !this.torrent || this.controller.signal.aborted) return
     this.running = false
     this.task.status = 'done'
     this.task.completedAt = Date.now()
@@ -550,8 +560,8 @@ export class TorrentRunner implements Runner {
     // Decided synchronously, so a torrent that will not seed starts its
     // teardown without yielding first.
     const source = this.reseedSource()
-    const reopened = source ? await this.reopenReadOnly(source) : false
-    if (!reopened || !this.handOverForSeeding()) await this.cleanup()
+    const reopened = source && !this.controller.signal.aborted ? await this.reopenReadOnly(source) : false
+    if (this.controller.signal.aborted || !reopened || !this.handOverForSeeding()) await this.cleanup()
 
     this.context.onFinished(this.task, null)
   }
@@ -591,12 +601,12 @@ export class TorrentRunner implements Runner {
     await new Promise<void>((resolve) => {
       try { torrent.destroy({ destroyStore: false }, () => resolve()) } catch { resolve() }
     })
-    if (this.client !== client) return false
+    if (this.client !== client || this.controller.signal.aborted) return false
 
     let seed: any = null
     try {
       const ReadOnlyChunkStore = await loadReadOnlyChunkStore()
-      if (this.client !== client) return false
+      if (this.client !== client || this.controller.signal.aborted) return false
       seed = client.add(torrentFile, {
         ...torrentDownloadOptions(this.task.dir),
         announce,
@@ -604,12 +614,34 @@ export class TorrentRunner implements Runner {
         bitfield: pieces
       })
       await new Promise<void>((resolve, reject) => {
-        const timer = setTimeout(() => reject(new Error('timed out reopening the torrent read-only')), READ_ONLY_REOPEN_MS)
+        const timer = setTimeout(() => {
+          cleanup()
+          reject(new Error('timed out reopening the torrent read-only'))
+        }, READ_ONLY_REOPEN_MS)
         timer.unref?.()
-        seed.once('ready', () => { clearTimeout(timer); resolve() })
-        seed.once('error', (error: unknown) => { clearTimeout(timer); reject(error) })
+        const onReady = (): void => { cleanup(); resolve() }
+        const onError = (error: unknown): void => { cleanup(); reject(error) }
+        const onAbort = (): void => { cleanup(); reject(new Error('Torrent seeding reopen was cancelled')) }
+        const cleanup = (): void => {
+          clearTimeout(timer)
+          seed.removeListener('ready', onReady)
+          seed.removeListener('error', onError)
+          this.controller.signal.removeEventListener('abort', onAbort)
+        }
+        seed.once('ready', onReady)
+        seed.once('error', onError)
+        this.controller.signal.addEventListener('abort', onAbort, { once: true })
       })
-      if (this.client !== client) return false
+      // Keep a persistent error listener on the seeding torrent so a late
+      // read/disk error (e.g. user moved or deleted the file while seeding)
+      // never crashes the Electron main process as an unhandled error event.
+      seed.on('error', (error: unknown) => {
+        log.warn(`seeding error for ${this.task.filename}: ${error instanceof Error ? error.message : String(error)}`)
+      })
+      if (this.client !== client || this.controller.signal.aborted) {
+        try { seed.destroy({ destroyStore: false }) } catch {}
+        return false
+      }
       this.torrent = seed as Torrent
       this.carried = carried
       return true

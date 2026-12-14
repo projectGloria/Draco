@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import type { DownloadTask } from '@shared/types'
 import { displaySource } from '@shared/display-source'
 import { useT } from '../i18n'
@@ -44,6 +44,9 @@ export default function GroupDetailDialog({
     () => (members.length > 0 ? summarizeGroup(groupId, members) : null),
     [groupId, members]
   )
+  useEffect(() => {
+    if (members.length === 0) onClose()
+  }, [members.length, onClose])
   if (!summary) return null
 
   const ids = members.map((task) => task.id)

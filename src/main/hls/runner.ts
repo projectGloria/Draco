@@ -123,6 +123,8 @@ export class HlsRunner implements Runner {
   private active = new Map<number, ActiveFetch>()
   private trackProgress = new Map<string, TrackProgress>()
   private keys = new Map<string, Buffer>()
+  private keyPromises = new Map<string, Promise<Buffer>>()
+  private poolController: AbortController | null = null
   private inFlight: Promise<void> | null = null
   private restarted = false
   /** Live connection ceiling; lowered each time the origin answers 429/503. */
@@ -274,6 +276,7 @@ export class HlsRunner implements Runner {
         this.task.detail = quotaDetail(error.resumesAt)
         this.deps.onFinished(this.task, error)
       } else if (error instanceof AbortedError || this.controller.signal.aborted) {
+        this.task.status = 'paused'
         this.task.speed = 0
         this.task.eta = null
         this.task.detail = null
@@ -304,6 +307,7 @@ export class HlsRunner implements Runner {
     // recreate files underneath it.
     await this.inFlight?.catch(() => {})
 
+    this.task.status = 'paused'
     this.task.speed = 0
     this.deps.onUpdate(this.task)
   }
@@ -565,6 +569,7 @@ export class HlsRunner implements Runner {
     this.completed = totalCompleted
     this.task.received = this.received
 
+    this.throwIfAborted()
     this.task.connections = Math.min(this.config.maxConnections, totalSegments)
     this.task.status = 'downloading'
     this.task.startedAt = this.task.startedAt ?? Date.now()
@@ -624,6 +629,10 @@ export class HlsRunner implements Runner {
     return { indices, bytes }
   }
 
+  private get poolSignal(): AbortSignal {
+    return this.poolController?.signal ?? this.controller.signal
+  }
+
   /** Runs init segments and media pieces through one global connection pool. */
   private async runSharedPool(jobs: Array<(slot: number) => Promise<void>>): Promise<void> {
     if (jobs.length === 0) return
@@ -638,15 +647,21 @@ export class HlsRunner implements Runner {
     this.busyStreak = 0
     this.cleanSinceBusy = 0
 
+    const poolController = new AbortController()
+    const onParentAbort = (): void => poolController.abort()
+    if (this.controller.signal.aborted) poolController.abort()
+    else this.controller.signal.addEventListener('abort', onParentAbort, { once: true })
+    this.poolController = poolController
+
     const worker = async (slot: number): Promise<void> => {
       for (;;) {
-        this.throwIfAborted()
+        if (this.poolSignal.aborted) throw new AbortedError()
         if (failed) return
         if (cursor >= jobs.length) return
         // A connection shed after a 429 idles rather than exiting, so it can
         // come back once the origin has accepted a run of clean pieces.
         if (slot >= this.connectionCap) {
-          await delay(500, this.controller.signal)
+          await delay(500, this.poolSignal)
           continue
         }
         const index = cursor++
@@ -655,8 +670,10 @@ export class HlsRunner implements Runner {
         try {
           await jobs[index](slot)
         } catch (err) {
+          if (err instanceof AbortedError && (failed || this.controller.signal.aborted)) return
           failed = true
           if (!firstError) firstError = err instanceof Error ? err : new Error(String(err))
+          poolController.abort()
           return
         } finally {
           this.active.delete(slot)
@@ -664,20 +681,25 @@ export class HlsRunner implements Runner {
       }
     }
 
-    for (let slot = 0; slot < workerCount; slot++) workers.push(worker(slot))
+    try {
+      for (let slot = 0; slot < workerCount; slot++) workers.push(worker(slot))
 
-    /*
-     * `allSettled`, not `all`. `all` rejects on the first worker to throw and
-     * abandons the rest mid-flight - and the first to throw is normally the one
-     * that noticed the abort, so a pause returned while its siblings were still
-     * inside a write, a close or a rename. `pause()` waits on this precisely so
-     * that `remove()` can delete the parts directory the moment it returns.
-     *
-     * A worker only ever rejects by throwing out of `throwIfAborted`; a failed
-     * job is already captured in `firstError` and returns normally. So nothing
-     * is being swallowed here that is not re-thrown two lines down.
-     */
-    await Promise.allSettled(workers)
+      /*
+       * `allSettled`, not `all`. `all` rejects on the first worker to throw and
+       * abandons the rest mid-flight - and the first to throw is normally the one
+       * that noticed the abort, so a pause returned while its siblings were still
+       * inside a write, a close or a rename. `pause()` waits on this precisely so
+       * that `remove()` can delete the parts directory the moment it returns.
+       *
+       * A worker only ever rejects by throwing out of `throwIfAborted`; a failed
+       * job is already captured in `firstError` and returns normally. So nothing
+       * is being swallowed here that is not re-thrown two lines down.
+       */
+      await Promise.allSettled(workers)
+    } finally {
+      this.controller.signal.removeEventListener('abort', onParentAbort)
+      this.poolController = null
+    }
     this.throwIfAborted()
     if (firstError) throw firstError
   }
@@ -692,7 +714,7 @@ export class HlsRunner implements Runner {
     let bytes: number
     const key = segment.key
     if (key) {
-      bytes = await withEncryptedSegmentSlot(this.controller.signal, async () => {
+      bytes = await withEncryptedSegmentSlot(this.poolSignal, async () => {
         const raw = await this.download(segment.url, segment.byteRange, slot)
         const body = await this.decrypt(raw, key, track.mediaSequence + index)
         await writeAtomic(path, body)
@@ -801,10 +823,10 @@ export class HlsRunner implements Runner {
     let busyRetry = false
 
     for (let attempt = 0; attempt < this.config.retryLimit; attempt++) {
-      this.throwIfAborted()
+      if (this.poolSignal.aborted) throw new AbortedError()
 
       const cooldown = this.busyUntil - Date.now()
-      if (cooldown > 0) await delay(cooldown * (1 + Math.random() * 0.25), this.controller.signal)
+      if (cooldown > 0) await delay(cooldown * (1 + Math.random() * 0.25), this.poolSignal)
 
       if (attempt > 0 && !busyRetry) {
         // Exponential with jitter, so a stream whose CDN hiccups does not have
@@ -814,7 +836,7 @@ export class HlsRunner implements Runner {
         const base = this.config.exponentialBackoff === false
           ? 2000
           : Math.min(15_000, 500 * 2 ** attempt)
-        await delay(base * (0.5 + Math.random()), this.controller.signal)
+        await delay(base * (0.5 + Math.random()), this.poolSignal)
       }
 
       try {
@@ -829,7 +851,7 @@ export class HlsRunner implements Runner {
         const allowPrivate = await this.taskHostIsPrivate()
         const res = await fetchGuarded(url, {
           headers,
-          signal: this.controller.signal,
+          signal: this.poolSignal,
           timeoutMs: this.config.timeoutMs,
           allowPrivate,
           startsPrivate: allowPrivate
@@ -869,8 +891,8 @@ export class HlsRunner implements Runner {
           const received = await streamResponseBody(
             res.body,
             (chunk) => sink.write(chunk),
-            (bytes) => this.deps.limiter.consume(bytes, this.controller.signal),
-            this.controller.signal,
+            (bytes) => this.deps.limiter.consume(bytes, this.poolSignal),
+            this.poolSignal,
             (bytes) => { if (state) state.bytes = bytes }
           )
 
@@ -883,7 +905,7 @@ export class HlsRunner implements Runner {
           await res.body?.cancel().catch(() => {})
         }
       } catch (err) {
-        if (this.controller.signal.aborted) throw new AbortedError()
+        if (this.poolSignal.aborted) throw new AbortedError()
         // Retrying cannot conjure budget that is already spent, and burning the
         // attempts here would turn the hold into "failed after 5 attempts".
         if (err instanceof QuotaExceededError || err instanceof EncryptedSegmentTooLargeError) throw err
@@ -938,47 +960,54 @@ export class HlsRunner implements Runner {
     let material = this.keys.get(key.url)
 
     if (!material) {
-      let lastError: Error | null = null
-      for (let attempt = 0; attempt < this.config.retryLimit; attempt++) {
-        this.throwIfAborted()
-        if (attempt > 0) {
-          const backoff = Math.min(15_000, 500 * 2 ** attempt) * (0.5 + Math.random())
-          await delay(backoff, this.controller.signal)
-        }
-        try {
-          const allowPrivate = await this.taskHostIsPrivate()
-          const res = await fetchGuarded(key.url, {
-            headers: headersForResource(key.url, this.task.url, buildHeaders(this.task.headers)),
-            signal: this.controller.signal,
-            timeoutMs: this.config.timeoutMs,
-            allowPrivate,
-            startsPrivate: allowPrivate
-          })
-
-          let candidate: Buffer
-          try {
-            if (!res.ok) throw new Error(`Could not fetch the decryption key (HTTP ${res.status})`)
-            candidate = await readResponseBytes(res, 16)
-          } finally {
-            await res.body?.cancel().catch(() => {})
-          }
-          if (candidate.length !== 16) throw new Error('Decryption key was not 16 bytes')
-          material = candidate
-          this.keys.set(key.url, material)
-          lastError = null
-          break
-        } catch (err) {
-          if (this.controller.signal.aborted) throw new AbortedError()
-          lastError = err instanceof Error ? err : new Error(String(err))
-        }
+      let pending = this.keyPromises.get(key.url)
+      if (!pending) {
+        pending = this.fetchKey(key.url).finally(() => {
+          this.keyPromises.delete(key.url)
+        })
+        this.keyPromises.set(key.url, pending)
       }
-      if (!material) {
-        throw new Error(`Decryption key failed after ${this.config.retryLimit} attempts: ${lastError?.message ?? 'unknown error'}`)
-      }
+      material = await pending
     }
 
     const decipher = createDecipheriv('aes-128-cbc', material, ivFor(key.iv, index))
     return Buffer.concat([decipher.update(body), decipher.final()])
+  }
+
+  private async fetchKey(keyUrl: string): Promise<Buffer> {
+    let lastError: Error | null = null
+    for (let attempt = 0; attempt < this.config.retryLimit; attempt++) {
+      if (this.poolSignal.aborted) throw new AbortedError()
+      if (attempt > 0) {
+        const backoff = Math.min(15_000, 500 * 2 ** attempt) * (0.5 + Math.random())
+        await delay(backoff, this.poolSignal)
+      }
+      try {
+        const allowPrivate = await this.taskHostIsPrivate()
+        const res = await fetchGuarded(keyUrl, {
+          headers: headersForResource(keyUrl, this.task.url, buildHeaders(this.task.headers)),
+          signal: this.poolSignal,
+          timeoutMs: this.config.timeoutMs,
+          allowPrivate,
+          startsPrivate: allowPrivate
+        })
+
+        let candidate: Buffer
+        try {
+          if (!res.ok) throw new Error(`Could not fetch the decryption key (HTTP ${res.status})`)
+          candidate = await readResponseBytes(res, 16)
+        } finally {
+          await res.body?.cancel().catch(() => {})
+        }
+        if (candidate.length !== 16) throw new Error('Decryption key was not 16 bytes')
+        this.keys.set(keyUrl, candidate)
+        return candidate
+      } catch (err) {
+        if (this.poolSignal.aborted) throw new AbortedError()
+        lastError = err instanceof Error ? err : new Error(String(err))
+      }
+    }
+    throw new Error(`Decryption key failed after ${this.config.retryLimit} attempts: ${lastError?.message ?? 'unknown error'}`)
   }
 
   /* ---------------------------------------------------------------- */
@@ -1103,7 +1132,7 @@ export class HlsRunner implements Runner {
               (progress.percent === null ? '…' : ` ${Math.round(progress.percent)}%`)
             : 'Unpacking ffmpeg…'
         this.deps.onUpdate(this.task)
-      })
+      }, this.controller.signal)
       this.throwIfAborted()
 
       this.task.detail = MUX_DETAIL

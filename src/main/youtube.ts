@@ -396,7 +396,11 @@ export function streamYouTubeChannel(
         })
       }
 
-      const idleTimer = setTimeout(() => killTree(proc), PLAYLIST_LOOKUP_TIMEOUT_MS)
+      let timedOut = false
+      const idleTimer = setTimeout(() => {
+        timedOut = true
+        killTree(proc)
+      }, PLAYLIST_LOOKUP_TIMEOUT_MS)
       const flushTimer = setInterval(() => {
         if (pending.length > 0) emit('fetching')
       }, 200)
@@ -412,15 +416,30 @@ export function streamYouTubeChannel(
           return
         }
         if (!entry || typeof entry !== 'object') return
+        if (entry._type === 'playlist') return
 
         const rawId = typeof entry.id === 'string' && entry.id.trim() ? entry.id.trim() : null
-        const rawUrl = typeof entry.webpage_url === 'string' && /^https?:\/\//i.test(entry.webpage_url)
+        const candidateUrl = typeof entry.webpage_url === 'string' && /^https?:\/\//i.test(entry.webpage_url)
           ? entry.webpage_url
           : typeof entry.url === 'string' && /^https?:\/\//i.test(entry.url)
             ? entry.url
             : rawId && /^[A-Za-z0-9_-]{11}$/.test(rawId)
               ? `https://www.youtube.com/watch?v=${rawId}`
               : null
+        if (!candidateUrl) return
+        // Skip channel tab entries (/videos, /shorts, /streams) that are not actual videos.
+        let rawUrl: string | null = candidateUrl
+        try {
+          const parsed = new URL(candidateUrl)
+          if (/(^|\.)youtube\.com$/i.test(parsed.hostname)) {
+            const isVideo =
+              (parsed.pathname === '/watch' && Boolean(parsed.searchParams.get('v'))) ||
+              /^\/(shorts|live|embed)\/[^/?#]+/i.test(parsed.pathname)
+            if (!isVideo) rawUrl = null
+          }
+        } catch {
+          rawUrl = null
+        }
         if (!rawUrl || seenUrls.has(rawUrl)) return
 
         if (limit !== null && seenUrls.size >= limit) {
@@ -497,7 +516,13 @@ export function streamYouTubeChannel(
           return
         }
         if (limitReached) {
-          emit('done')
+          emit('done', {
+          warning: timedOut
+            ? 'Stopped after YouTube stopped responding; showing partial results.'
+            : code !== 0
+              ? `Only part of the YouTube channel could be listed (yt-dlp exited with ${code}).`
+              : undefined
+        })
           resolve()
           return
         }
@@ -508,7 +533,13 @@ export function streamYouTubeChannel(
           resolve()
           return
         }
-        emit('done')
+        emit('done', {
+          warning: timedOut
+            ? 'Stopped after YouTube stopped responding; showing partial results.'
+            : code !== 0
+              ? `Only part of the YouTube channel could be listed (yt-dlp exited with ${code}).`
+              : undefined
+        })
         resolve()
       })
     })

@@ -1,6 +1,7 @@
-import { createHash } from 'node:crypto'
+import { randomBytes } from 'node:crypto'
+import { createReadStream } from 'node:fs'
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
-import { readFile, stat } from 'node:fs/promises'
+import { stat } from 'node:fs/promises'
 import { extname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 
 const MIME_TYPES: Record<string, string> = {
@@ -36,6 +37,7 @@ export class SitePreviewServer {
   private port: number | null = null
   private startPromise: Promise<number> | null = null
   private roots = new Map<string, string>()
+  private rootKeys = new Map<string, string>()
 
   async ensureStarted(): Promise<number> {
     if (this.port !== null && this.server?.listening) return this.port
@@ -66,8 +68,13 @@ export class SitePreviewServer {
   async urlFor(rootDir: string, filePath: string): Promise<string> {
     const resolvedRoot = resolve(rootDir)
     const resolvedFile = resolve(filePath)
-    const key = createHash('sha1').update(resolvedRoot.toLowerCase()).digest('hex').slice(0, 12)
-    this.roots.set(key, resolvedRoot)
+    const normalizedRoot = resolvedRoot.toLowerCase()
+    let key = this.rootKeys.get(normalizedRoot)
+    if (!key) {
+      key = randomBytes(12).toString('base64url')
+      this.rootKeys.set(normalizedRoot, key)
+      this.roots.set(key, resolvedRoot)
+    }
 
     const rel = relative(resolvedRoot, resolvedFile)
     const posixRel = rel && !rel.startsWith('..') && !isAbsolute(rel)
@@ -80,6 +87,17 @@ export class SitePreviewServer {
 
   private async handleRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
     try {
+      const expectedHost = this.port !== null ? `127.0.0.1:${this.port}` : null
+      if (!expectedHost || req.headers.host !== expectedHost) {
+        res.writeHead(403)
+        res.end('Forbidden')
+        return
+      }
+      if (req.method !== 'GET' && req.method !== 'HEAD') {
+        res.writeHead(405)
+        res.end('Method not allowed')
+        return
+      }
       const parsed = new URL(req.url ?? '/', 'http://127.0.0.1')
       const segments = parsed.pathname.replace(/^\/+/, '').split('/')
       const key = segments[0]
@@ -114,14 +132,58 @@ export class SitePreviewServer {
         return
       }
 
-      const data = await readFile(filePath)
       const mime = MIME_TYPES[extname(filePath).toLowerCase()] ?? 'application/octet-stream'
-      res.writeHead(200, {
+      const total = info.size
+      const rangeHeader = typeof req.headers.range === 'string' ? req.headers.range : null
+      let start = 0
+      let end = total > 0 ? total - 1 : 0
+      let status = 200
+      const headers: Record<string, string> = {
         'Content-Type': mime,
-        'Content-Length': String(data.length),
+        'Accept-Ranges': 'bytes',
         'Cache-Control': 'no-store'
+      }
+
+      if (rangeHeader && total > 0) {
+        const match = /^bytes=(\d*)-(\d*)$/i.exec(rangeHeader.trim())
+        if (!match) {
+          res.writeHead(416, { 'Content-Range': `bytes */${total}` })
+          res.end()
+          return
+        }
+        const rawStart = match[1] ? Number(match[1]) : null
+        const rawEnd = match[2] ? Number(match[2]) : null
+        if (rawStart === null && rawEnd !== null) {
+          start = Math.max(0, total - rawEnd)
+          end = total - 1
+        } else {
+          start = rawStart ?? 0
+          end = rawEnd !== null ? Math.min(total - 1, rawEnd) : total - 1
+        }
+        if (start >= total || start > end) {
+          res.writeHead(416, { 'Content-Range': `bytes */${total}` })
+          res.end()
+          return
+        }
+        status = 206
+        headers['Content-Range'] = `bytes ${start}-${end}/${total}`
+        headers['Content-Length'] = String(end - start + 1)
+      } else {
+        headers['Content-Length'] = String(total)
+      }
+
+      res.writeHead(status, headers)
+      if (req.method === 'HEAD' || total === 0) {
+        res.end()
+        return
+      }
+
+      const stream = createReadStream(filePath, { start, end })
+      stream.on('error', () => {
+        if (!res.destroyed) res.destroy()
       })
-      res.end(req.method === 'HEAD' ? undefined : data)
+      res.on('close', () => stream.destroy())
+      stream.pipe(res)
     } catch {
       if (!res.headersSent) res.writeHead(500)
       res.end()

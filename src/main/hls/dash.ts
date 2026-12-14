@@ -30,6 +30,8 @@ export class DashRunner implements Runner {
   private reservedTarget: string | null = null
   /** Set when a child stopped on the transfer quota rather than on a failure. */
   private quotaError: QuotaExceededError | null = null
+  private videoError: Error | null = null
+  private audioError: Error | null = null
   /** Display-only audio size estimate before probeUrl reports the real Content-Length. */
   private audioEstimatedSize: number | null = null
   private lifecyclePromise: Promise<void> | null = null
@@ -83,6 +85,8 @@ export class DashRunner implements Runner {
         // stops the pair. Kept so `start` can report it as a hold rather than
         // letting the mux run on a file that was never finished.
         if (error instanceof QuotaExceededError) this.quotaError = error
+        else if (childTask.id === videoTask.id) this.videoError = error
+        else this.audioError = error
         // Stop the sibling, but do not abort the parent controller. An abort
         // is a user pause in the parent's catch path and would hide this real
         // child failure by leaving the composite task stuck on "probing".
@@ -137,6 +141,8 @@ export class DashRunner implements Runner {
     this.running = true
     this.muxing = false
     this.quotaError = null
+    this.videoError = null
+    this.audioError = null
     this.controller = new AbortController()
 
     const lifecycle = this.runLifecycle()
@@ -174,8 +180,8 @@ export class DashRunner implements Runner {
 
       await Promise.all([vPromise, aPromise])
       if (this.quotaError) throw this.quotaError
-      if (this.videoRunner.task.status === 'error') throw new Error(this.videoRunner.task.error || 'Video fetch failed')
-      if (this.audioRunner.task.status === 'error') throw new Error(this.audioRunner.task.error || 'Audio fetch failed')
+      if (this.videoRunner.task.status === 'error') throw this.videoError ?? new Error(this.videoRunner.task.error || 'Video fetch failed')
+      if (this.audioRunner.task.status === 'error') throw this.audioError ?? new Error(this.audioRunner.task.error || 'Audio fetch failed')
       if (this.controller.signal.aborted) throw new AbortedError()
 
       // Neither half may be short of its final name here. Muxing a stream that
@@ -196,7 +202,7 @@ export class DashRunner implements Runner {
             ? 'Fetching ffmpeg' + (progress.percent === null ? '…' : ` ${Math.round(progress.percent)}%`)
             : 'Unpacking ffmpeg…'
         this.deps.onUpdate(this.task)
-      })
+      }, this.controller.signal)
 
       if (this.controller.signal.aborted) throw new AbortedError()
 

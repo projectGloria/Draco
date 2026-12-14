@@ -108,7 +108,7 @@ export default function OptionsDialog({
     setSaving(true)
     try {
       if (categoriesDirty) {
-        await persistCategories(categoriesDraft)
+        if (!await persistCategories(categoriesDraft)) return
       }
       if (Object.keys(changesRef.current).length > 0) {
         if (!await persist(changesRef.current)) return
@@ -461,12 +461,12 @@ function GeneralTab({ settings, patch }: {
             className="field text-[12px]"
             placeholder="C:\\Program Files\\Scanner\\scan.exe"
           />
-          <textarea
+          <ListTextarea
             rows={2}
-            value={settings.antivirusArgs.join('\n')}
-            onChange={(event) => void patch({
-              antivirusArgs: event.target.value.split(/\r?\n/).filter(Boolean)
-            })}
+            values={settings.antivirusArgs}
+            joinWith="\n"
+            splitBy={/\r?\n/}
+            onCommit={(antivirusArgs) => void patch({ antivirusArgs })}
             className="field text-[12px]"
             placeholder={'--scan\n{file}'}
           />
@@ -824,7 +824,7 @@ function ConnectionTab({ settings, patch }: {
   }
 
   return (
-    <div className="space-y-4 max-h-[410px] overflow-y-auto pr-1">
+    <div className="space-y-4">
       <div className="rounded-lg border border-line bg-white/[0.02] p-3.5 space-y-2.5">
         <div className="flex items-start justify-between gap-3">
           <div className="min-w-0 flex-1">
@@ -1393,11 +1393,12 @@ function CategoriesTab({
               label="Extensions"
               hint="Space separated, without dots. A file matching none of the categories stays in the download folder."
             >
-              <textarea
-                value={current.extensions.join(' ')}
-                onChange={(event) =>
-                  patchCurrent({ extensions: event.target.value.split(/[\s,]+/).filter(Boolean) })
-                }
+              <ListTextarea
+                resetKey={current.id}
+                values={current.extensions}
+                joinWith=" "
+                splitBy={/[\s,]+/}
+                onCommit={(extensions) => patchCurrent({ extensions })}
                 rows={4}
                 spellCheck={false}
                 className="field font-mono text-[11.5px] leading-relaxed resize-none"
@@ -1408,9 +1409,12 @@ function CategoriesTab({
               label="Site rules"
               hint="Host suffixes, space separated. Site matches take precedence over extensions."
             >
-              <textarea
-                value={current.hosts.join(' ')}
-                onChange={(event) => patchCurrent({ hosts: event.target.value.split(/[\s,]+/).filter(Boolean) })}
+              <ListTextarea
+                resetKey={current.id}
+                values={current.hosts}
+                joinWith=" "
+                splitBy={/[\s,]+/}
+                onCommit={(hosts) => patchCurrent({ hosts })}
                 rows={2}
                 spellCheck={false}
                 className="field font-mono text-[11.5px] resize-none"
@@ -1615,13 +1619,11 @@ function BrowserTab({ settings, patch }: {
         label="Only these extensions"
         hint="Space separated, without dots. Leave empty to consider every download."
       >
-        <textarea
-          value={settings.takeoverExtensions.join(' ')}
-          onChange={(event) =>
-            void patch({
-              takeoverExtensions: event.target.value.split(/[\s,]+/).filter(Boolean)
-            })
-          }
+        <ListTextarea
+          values={settings.takeoverExtensions}
+          joinWith=" "
+          splitBy={/[\s,]+/}
+          onCommit={(takeoverExtensions) => void patch({ takeoverExtensions })}
           rows={2}
           spellCheck={false}
           className="field font-mono text-[11.5px] resize-none"
@@ -1632,19 +1634,77 @@ function BrowserTab({ settings, patch }: {
         label="Never take over from these sites"
         hint="Host names, space separated. Worth filling in for banking and anything behind a single-use link."
       >
-        <textarea
-          value={settings.takeoverExcludeHosts.join(' ')}
-          onChange={(event) =>
-            void patch({
-              takeoverExcludeHosts: event.target.value.split(/[\s,]+/).filter(Boolean)
-            })
-          }
+        <ListTextarea
+          values={settings.takeoverExcludeHosts}
+          joinWith=" "
+          splitBy={/[\s,]+/}
+          onCommit={(takeoverExcludeHosts) => void patch({ takeoverExcludeHosts })}
           rows={2}
           spellCheck={false}
           className="field font-mono text-[11.5px] resize-none"
         />
       </Field>
     </div>
+  )
+}
+
+/**
+ * Textarea bound to a string array without stripping trailing spaces/newlines
+ * while the user is typing.
+ */
+function ListTextarea({
+  values,
+  joinWith,
+  splitBy,
+  onCommit,
+  resetKey,
+  rows,
+  spellCheck,
+  className,
+  placeholder
+}: {
+  values: string[]
+  joinWith: string
+  splitBy: RegExp
+  onCommit(next: string[]): void
+  resetKey?: string
+  rows: number
+  spellCheck?: boolean
+  className?: string
+  placeholder?: string
+}): React.ReactElement {
+  const joined = values.join(joinWith)
+  const [text, setText] = useState(joined)
+  const focusedRef = useRef(false)
+  const lastResetKey = useRef(resetKey)
+
+  useEffect(() => {
+    if (lastResetKey.current !== resetKey) {
+      lastResetKey.current = resetKey
+      setText(joined)
+      return
+    }
+    if (!focusedRef.current) setText(joined)
+  }, [joined, resetKey])
+
+  return (
+    <textarea
+      rows={rows}
+      spellCheck={spellCheck}
+      className={className}
+      placeholder={placeholder}
+      value={text}
+      onFocus={() => { focusedRef.current = true }}
+      onBlur={() => {
+        focusedRef.current = false
+        setText(text.split(splitBy).filter(Boolean).join(joinWith))
+      }}
+      onChange={(event) => {
+        const raw = event.target.value
+        setText(raw)
+        onCommit(raw.split(splitBy).filter(Boolean))
+      }}
+    />
   )
 }
 

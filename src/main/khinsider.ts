@@ -284,7 +284,10 @@ async function fetchPage(
     },
     timeoutMs: 30_000
   })
-  if (!response.ok) throw new Error(`khinsider returned HTTP ${response.status}`)
+  if (!response.ok) {
+    await response.body?.cancel().catch(() => {})
+    throw new Error(`khinsider returned HTTP ${response.status}`)
+  }
   const html = await readResponseText(response, MAX_HTML_BYTES)
   return { html, url: response.url || url }
 }
@@ -344,6 +347,12 @@ function decodeHtml(value: string): string {
     .replace(/&lt;/gi, '<')
     .replace(/&gt;/gi, '>')
     .replace(/&nbsp;/gi, ' ')
-    .replace(/&#(\d+);/g, (_whole, code: string) => String.fromCodePoint(Number(code)))
-    .replace(/&#x([0-9a-f]+);/gi, (_whole, code: string) => String.fromCodePoint(parseInt(code, 16)))
+    .replace(/&#(\d+);/g, (whole, code: string) => {
+      const n = Number(code)
+      return n >= 0 && n <= 0x10ffff ? String.fromCodePoint(n) : whole
+    })
+    .replace(/&#x([0-9a-f]+);/gi, (whole, code: string) => {
+      const n = parseInt(code, 16)
+      return n >= 0 && n <= 0x10ffff ? String.fromCodePoint(n) : whole
+    })
 }

@@ -1,7 +1,8 @@
 import { randomUUID } from 'node:crypto'
-import { mkdir, open, readdir, readFile, rename, rm } from 'node:fs/promises'
+import { mkdir, open, readdir, readFile, rm } from 'node:fs/promises'
 import { basename, dirname, join } from 'node:path'
 import type { ProbeResult, Segment } from '../../shared/types.ts'
+import { renameWithRetry } from './naming.ts'
 
 /**
  * The resume contract. Next to `<name>.dracodl` sits `<name>.dracodl.json`
@@ -45,7 +46,7 @@ export async function writeJournal(path: string, data: JournalData): Promise<voi
     } finally {
       await fh.close()
     }
-    await rename(tmp, path)
+    await renameWithRetry(tmp, path)
   } catch (err) {
     // On success the rename consumed the temp file; only clean up after a
     // failure that left one behind.

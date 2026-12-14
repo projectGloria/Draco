@@ -105,6 +105,13 @@ export default function TaskDetailDialog({
     previousTask.current = storedTask
   }, [storedTask, onClose])
 
+  const storedCanonicalUrl = storedTask
+    ? (storedTask.youtube?.pageUrl ?? storedTask.sourceUrl ?? storedTask.url)
+    : null
+  const thumbnail = useThumbnail(
+    storedTask ? (storedTask.thumbnailUrl ?? youtubeThumbnailUrl(storedCanonicalUrl!)) : null
+  )
+
   if (!storedTask) return null
 
   // The list feed carries everything except the diagnostics; the poll carries
@@ -117,10 +124,9 @@ export default function TaskDetailDialog({
     task.status === 'processing' || task.status === 'scanning'
   const hint = recoveryHint(task)
   const showContents = task.kind === 'torrent' && torrentTab === 'content'
-  const canonicalUrl = task.youtube?.pageUrl ?? task.sourceUrl ?? task.url
+  const canonicalUrl = storedCanonicalUrl!
   const shownUrl = displayTaskUrl(task)
   const copyAddress = shortYouTubeUrl(canonicalUrl) ?? canonicalUrl
-  const thumbnail = useThumbnail(task.thumbnailUrl ?? youtubeThumbnailUrl(canonicalUrl))
 
   async function patchTask(patch: { filename?: string; description?: string; queueId?: string | null }): Promise<void> {
     try {

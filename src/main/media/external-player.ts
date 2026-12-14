@@ -1,3 +1,4 @@
+import { randomBytes } from 'node:crypto'
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import { spawn } from 'node:child_process'
 import { access, writeFile } from 'node:fs/promises'
@@ -10,6 +11,10 @@ import { handleMediaProtocolRequest, resolveWatchSession } from './watch-server.
 import { logger } from '../log.ts'
 
 const log = logger('external-player')
+
+function systemTool(name: string): string {
+  return join(process.env.SystemRoot || 'C:\\Windows', 'System32', name)
+}
 
 export type ExternalPlayerKind = 'mpv' | 'vlc' | 'mpc' | 'wmplayer' | 'generic'
 
@@ -108,7 +113,7 @@ function runCommandOutput(command: string, args: string[]): Promise<{ code: numb
 
 async function regQueryValue(key: string, valueName: string): Promise<string | null> {
   const args = ['query', key, ...(valueName ? ['/v', valueName] : ['/ve'])]
-  const { code, stdout } = await runCommandOutput('reg.exe', args)
+  const { code, stdout } = await runCommandOutput(systemTool('reg.exe'), args)
   if (code !== 0) return null
   const match = /REG_[A-Z_]+\s+(.*)$/m.exec(stdout)
   const data = match ? match[1].trim() : null
@@ -179,7 +184,7 @@ export async function resolveWindowsMediaPlayer(filename: string): Promise<Resol
 
   // 2. Check PATH for mpv or vlc
   for (const bin of ['mpv.exe', 'vlc.exe', 'mpc-hc64.exe', 'mpc-be64.exe']) {
-    const { code, stdout } = await runCommandOutput('where.exe', [bin])
+    const { code, stdout } = await runCommandOutput(systemTool('where.exe'), [bin])
     if (code === 0) {
       const first = stdout.split(/\r?\n/).map((l) => l.trim()).find(Boolean)
       if (first && (await fileExists(first))) {
@@ -233,6 +238,8 @@ export class LoopbackWatchServer {
   private manager: DownloadManager
   private getTempDir: () => string | undefined
 
+  private tokens = new Map<string, { taskId: string; torrentFilePath?: string }>()
+
   constructor(manager: DownloadManager, getTempDir: () => string | undefined) {
     this.manager = manager
     this.getTempDir = getTempDir
@@ -283,10 +290,17 @@ export class LoopbackWatchServer {
     const safeName = encodeURIComponent(rawName)
     const encodedId = encodeURIComponent(taskId)
     const fileParam = torrentFilePath ? `&file=${encodeURIComponent(torrentFilePath)}` : ''
+    const token = randomBytes(18).toString('base64url')
+    this.tokens.set(token, { taskId, torrentFilePath })
+    // Bound token table to avoid unbounded growth over long sessions.
+    if (this.tokens.size > 64) {
+      const oldest = this.tokens.keys().next().value
+      if (oldest) this.tokens.delete(oldest)
+    }
 
-    const videoUrl = `http://127.0.0.1:${port}/stream/${encodedId}/${safeName}?track=video${fileParam}`
+    const videoUrl = `http://127.0.0.1:${port}/stream/${token}/${encodedId}/${safeName}?track=video${fileParam}`
     const audioUrl = session.hasDualTrack
-      ? `http://127.0.0.1:${port}/stream/${encodedId}/${safeName}.m4a?track=audio`
+      ? `http://127.0.0.1:${port}/stream/${token}/${encodedId}/${safeName}.m4a?track=audio`
       : null
 
     return {
@@ -299,16 +313,45 @@ export class LoopbackWatchServer {
 
   private async handleHttp(req: IncomingMessage, res: ServerResponse): Promise<void> {
     try {
+      // Defend against DNS rebinding and browser-initiated cross-origin reads.
+      const expectedHost = this.port !== null ? `127.0.0.1:${this.port}` : null
+      if (!expectedHost || req.headers.host !== expectedHost || req.headers.origin) {
+        res.writeHead(403)
+        res.end('Forbidden')
+        return
+      }
+      if (req.method !== 'GET' && req.method !== 'HEAD') {
+        res.writeHead(405)
+        res.end('Method not allowed')
+        return
+      }
+
       const urlObj = new URL(req.url ?? '/', 'http://127.0.0.1')
       const parts = urlObj.pathname.replace(/^\/+/, '').split('/')
-      // Expect /stream/<taskId> or /stream/<taskId>/<filename>
-      if (parts[0] !== 'stream' || !parts[1]) {
+      // Expect /stream/<token>/<taskId> or /stream/<token>/<taskId>/<filename>
+      if (parts[0] !== 'stream' || !parts[1] || !parts[2]) {
         res.writeHead(404)
         res.end('Not found')
         return
       }
 
-      const encodedTaskId = parts[1]
+      const token = parts[1]
+      const grant = this.tokens.get(token)
+      const encodedTaskId = parts[2]
+      let decodedTaskId = ''
+      try {
+        decodedTaskId = decodeURIComponent(encodedTaskId)
+      } catch {
+        res.writeHead(400)
+        res.end('Bad request')
+        return
+      }
+      const requestedFile = urlObj.searchParams.get('file') ?? undefined
+      if (!grant || grant.taskId !== decodedTaskId || (grant.torrentFilePath && grant.torrentFilePath !== requestedFile)) {
+        res.writeHead(403)
+        res.end('Forbidden')
+        return
+      }
       const internalUrl = `draco-media://stream/${encodedTaskId}${urlObj.search}`
       const controller = new AbortController()
       req.on('close', () => controller.abort())
@@ -381,21 +424,31 @@ export async function launchExternalPlayerForTask(
   if (player) {
     const args = player.argsFor(videoUrl, audioUrl, title)
     log.info(`launching external player ${player.executable} for ${title}`)
-    const child = spawn(player.executable, args, {
-      detached: true,
-      stdio: 'ignore',
-      shell: false,
-      windowsHide: false
+    const spawned = await new Promise<boolean>((resolve) => {
+      const child = spawn(player.executable, args, {
+        detached: true,
+        stdio: 'ignore',
+        shell: false,
+        windowsHide: false
+      })
+      child.once('error', (err) => {
+        log.warn(`failed to launch external player ${player.executable}: ${err.message}`)
+        resolve(false)
+      })
+      child.once('spawn', () => {
+        child.unref()
+        resolve(true)
+      })
     })
-    child.unref()
-    return true
+    if (spawned) return true
   }
 
   // Fallback for UWP / Movies & TV when no Win32 executable was resolved:
   // write a temporary .m3u8 playlist pointing to the loopback HTTP stream and open it via the shell.
   if (openPathFallback) {
     const m3uPath = join(tempDir, `draco-watch-${taskId.replace(/[^a-z0-9_-]/gi, '')}.m3u8`)
-    const m3uContent = `#EXTM3U\n#EXTINF:-1,${title}\n${videoUrl}\n`
+    const safeTitle = title.replace(/[\r\n]+/g, ' ').trim()
+    const m3uContent = `#EXTM3U\n#EXTINF:-1,${safeTitle}\n${videoUrl}\n`
     await writeFile(m3uPath, m3uContent, 'utf8')
     const err = await openPathFallback(m3uPath)
     return err === ''

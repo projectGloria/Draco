@@ -243,7 +243,12 @@ function parseLayer(argv: string[], source: 'cli' | 'config'): Layer {
     const mediaBooleans = new Set(['--write-thumbnail', '--embed-thumbnail', '--embed-metadata', '--embed-chapters', '--windows-filenames', '--no-mtime'])
     if (mediaValues.has(flag) || mediaBooleans.has(flag)) {
       const value = mediaValues.has(flag) ? inline ?? argv[++i] : true
-      if (value === undefined || value === '' || (typeof value === 'string' && value.startsWith('--'))) throw new UsageError(`${flag} needs a value`)
+      const allowLeadingDash = flag === '-S' || flag === '--format-sort'
+      if (
+        value === undefined ||
+        value === '' ||
+        (typeof value === 'string' && (value.startsWith('--') || (!allowLeadingDash && inline === undefined && value.startsWith('-'))))
+      ) throw new UsageError(`${flag} needs a value`)
       if (mediaBooleans.has(flag) && inline !== undefined) throw new UsageError(`${flag} does not take a value`)
       ;(options.mediaOptions ??= {})[flag === '-S' ? '--format-sort' : flag] = value
       continue
@@ -388,7 +393,11 @@ export function parseFormat(value: string): FormatSpec {
   if (v === 'worst' || v === 'w') return { kind: 'worst' }
   if (v === 'bestaudio' || v === 'ba' || v === 'audio') return { kind: 'bestaudio' }
   const index = /^#(\d+)$/.exec(v)
-  if (index) return { kind: 'index', index: Number(index[1]) }
+  if (index) {
+    const n = Number(index[1])
+    if (n >= 1) return { kind: 'index', index: n }
+    throw new UsageError(`format index must be at least #1: ${value}`)
+  }
   // "720", "720p", and yt-dlp's "best[height<=720]" / "bv*[height<=720]+ba".
   const height = /^(\d{3,4})p?$/.exec(v) ?? /height<=?(\d{3,4})\]/.exec(v)
   if (height) return { kind: 'height', height: Number(height[1]) }

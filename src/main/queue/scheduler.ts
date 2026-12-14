@@ -296,13 +296,20 @@ export class Scheduler {
     for (const queue of this.queues) {
       if (queue.mode !== 'manual') {
         const shouldRun = this.inWindow(queue, now)
-        if (shouldRun && !queue.running) {
+        if (
+          shouldRun &&
+          !queue.running &&
+          !this.drained.has(queue.id) &&
+          !(queue.mode === 'onetime' && queue.oneTimeCompleted)
+        ) {
           queue.running = true
           log.info(`queue "${queue.name}" entered its window`)
         } else if (!shouldRun && queue.running && queue.stopTime) {
           queue.running = false
           log.info(`queue "${queue.name}" left its window`)
-          void this.deps.manager.pause(this.tasksOf(queue).map((t) => t.id))
+          void this.deps.manager.pause(this.tasksOf(queue).map((t) => t.id)).catch((err) => {
+            log.warn(`failed to pause queue "${queue.name}" leaving window: ${err instanceof Error ? err.message : String(err)}`)
+          })
         }
       }
 
@@ -314,7 +321,9 @@ export class Scheduler {
     }
 
     if (this.fingerprint() !== before) {
-      void this.persist()
+      void this.persist().catch((err) => {
+        log.warn(`failed to persist queues: ${err instanceof Error ? err.message : String(err)}`)
+      })
       this.deps.onQueues(this.queues)
     }
     this.deps.manager.applySettings()

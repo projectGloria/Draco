@@ -187,6 +187,7 @@ export class TaskRunner {
    */
   private connectionTarget = 1
   private busyRetries = 0
+  private busyUntil = 0
   private requestFullRange = false
   private sequentialRanges = false
   private pauseRequested = false
@@ -750,7 +751,7 @@ export class TaskRunner {
       })
       .catch(async (err: Error) => {
         // A busy backoff keeps the slot held until the delay has elapsed.
-        const busyBackoff = err instanceof ServerBusyError && this.busyRetries < this.config.retryLimit
+        const busyBackoff = err instanceof ServerBusyError && (this.busyRetries < this.config.retryLimit || Date.now() < this.busyUntil)
         if (!busyBackoff) seg.active = false
         if (err instanceof AbortedError) return
 
@@ -800,26 +801,36 @@ export class TaskRunner {
         // The server is capping parallelism rather than failing. Give back a
         // connection and leave the range for whoever frees up next; the work is
         // not lost, it just proceeds narrower.
-        if (err instanceof ServerBusyError && this.busyRetries < this.config.retryLimit) {
-          this.busyRetries++
-          // An explicit refusal outranks anything throughput has to say.
-          this.ramp?.stop()
-          if (this.connectionCap > 1) this.connectionCap--
-          this.task.connections = this.connectionCap
-          try {
-            const host = new URL(this.task.finalUrl || this.task.url).hostname.toLowerCase()
-            recordLearnedHostCap(host, this.connectionCap)
-          } catch {}
+        if (err instanceof ServerBusyError && (this.busyRetries < this.config.retryLimit || Date.now() < this.busyUntil)) {
+          const now = Date.now()
+          const fresh = now >= this.busyUntil
+          if (fresh) {
+            this.busyRetries++
+            // An explicit refusal outranks anything throughput has to say.
+            this.ramp?.stop()
+            if (this.connectionCap > 1) this.connectionCap--
+            this.task.connections = this.connectionCap
+            try {
+              const host = new URL(this.task.finalUrl || this.task.url).hostname.toLowerCase()
+              recordLearnedHostCap(host, this.connectionCap)
+            } catch {}
+          }
           // Hold the slot open while backing off, so the loop does not spin and
-          // immediately re-provoke the same refusal.
-          const fallback = Math.min(30_000, 1000 * 2 ** (this.busyRetries - 1))
-          const waitMs = err.retryAfterMs ?? fallback
-          // This is the one thing that can hold a transfer still for tens of
-          // seconds while nothing looks wrong, so it does not get to be silent.
-          log.warn(
-            `${this.task.filename}: server refused another connection (HTTP ${err.statusCode}); ` +
-            `backing off ${Math.round(waitMs / 1000)}s, cap now ${this.connectionCap}, refusal ${this.busyRetries}/${this.config.retryLimit}`
-          )
+          // immediately re-provoke the same refusal. Coalesce simultaneous
+          // refusals across sibling workers into one shared cooldown window.
+          const fallback = Math.min(30_000, 1000 * 2 ** Math.max(0, this.busyRetries - 1))
+          const waitMs = fresh
+            ? (err.retryAfterMs ?? fallback)
+            : Math.max(250, this.busyUntil - now)
+          if (fresh) {
+            this.busyUntil = now + waitMs
+            // This is the one thing that can hold a transfer still for tens of
+            // seconds while nothing looks wrong, so it does not get to be silent.
+            log.warn(
+              `${this.task.filename}: server refused another connection (HTTP ${err.statusCode}); ` +
+              `backing off ${Math.round(waitMs / 1000)}s, cap now ${this.connectionCap}, refusal ${this.busyRetries}/${this.config.retryLimit}`
+            )
+          }
           await delay(waitMs, this.controller.signal)
           seg.active = false
           this.fill()

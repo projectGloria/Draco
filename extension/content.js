@@ -649,7 +649,7 @@ async function grab(entry) {
 
   if (isYouTube) {
     try {
-      const reply = await chrome.runtime.sendMessage({ type: 'draco:resolve-youtube' })
+      const reply = await sendToExtension({ type: 'draco:resolve-youtube' })
       if (reply?.ok) {
         setLabel(entry, 'Opened in Draco', 'done')
         retire(entry)
@@ -680,7 +680,7 @@ async function grab(entry) {
       return
     }
     try {
-      const reply = await chrome.runtime.sendMessage({ type: 'draco:grab-best', postUrl })
+      const reply = await sendToExtension({ type: 'draco:grab-best', postUrl })
       if (reply?.ok) {
         setLabel(entry, 'Opened in Draco', 'done')
         retire(entry)
@@ -710,7 +710,7 @@ async function grab(entry) {
     })
   let reply
   try {
-    reply = await chrome.runtime.sendMessage({
+    reply = await sendToExtension({
       type: 'draco:grab-best',
       videoSrc: /^https?:/i.test(source) ? source : '',
       videoWidth: Number(entry.video.videoWidth) || null,

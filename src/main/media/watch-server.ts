@@ -367,6 +367,7 @@ export async function serveByteSourceResponse(
 
   let cursor = start
   let cancelled = false
+  let zeroReadSince: number | null = null
 
   const stream = new ReadableStream<Uint8Array>({
     async pull(controller) {
@@ -418,10 +419,16 @@ export async function serveByteSourceResponse(
             controller.close()
             return
           }
+          zeroReadSince = zeroReadSince ?? Date.now()
+          if (Date.now() - zeroReadSince > MAX_WAIT_MS) {
+            controller.close()
+            return
+          }
           await new Promise((r) => setTimeout(r, POLL_INTERVAL_MS))
           continue
         }
 
+        zeroReadSince = null
         cursor += bytesRead
         controller.enqueue(new Uint8Array(buffer.buffer, buffer.byteOffset, bytesRead))
         return
@@ -604,6 +611,7 @@ export async function handleMediaProtocolRequest(
 
   const task = manager.get(taskId)
   if (!task) return new Response('Task not found', { status: 404 })
+  if (!isPlayableMediaTask(task)) return new Response('Task is not playable media', { status: 403 })
 
   const track = parsed.searchParams.get('track') === 'audio' ? 'audio' : 'video'
   const torrentFilePath = parsed.searchParams.get('file') ?? undefined

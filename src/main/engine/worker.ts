@@ -394,8 +394,15 @@ async function attemptSegment(seg: Segment, ctx: SegmentContext, forceCloseConne
       ctx.onBytes(landed)
 
       // Pay for the bytes only after they are safely written. Awaiting here is
-      // what applies backpressure all the way down to the socket.
+      // what applies backpressure all the way down to the socket. Pause the
+      // stall watchdog while legitimately throttled by the rate limiter so low
+      // speed limits do not falsely abort healthy connections.
+      if (stallTimer) {
+        clearTimeout(stallTimer)
+        stallTimer = null
+      }
       await ctx.limiter.consume(landed, ctx.signal)
+      resetWatchdog()
       return landed === total
     }
 

@@ -28,7 +28,7 @@ export function runConversion(file: string, args: string[], signal: AbortSignal)
 
 export async function convertMedia(input: string, output: string, format: 'mp4' | 'mp3', signal: AbortSignal): Promise<void> {
   const { ensureFfmpeg } = await import('../hls/ffmpeg.ts')
-  const file = await ensureFfmpeg()
+  const file = await ensureFfmpeg(undefined, signal)
   const args = ['-y', '-nostdin', '-hide_banner', '-loglevel', 'error', '-i', input]
   if (format === 'mp4') args.push('-c:v', 'copy', '-c:a', 'copy')
   else args.push('-vn', '-c:a', 'libmp3lame', '-q:a', '2')

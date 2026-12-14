@@ -52,14 +52,15 @@ export async function crawlSite(
     respectRobots: raw.respectRobots !== false
   }
   const robots = options.respectRobots ? await loadRobots(start.origin, signal) : []
+  if (blockedByRobots(start, robots)) {
+    throw new Error('Blocked by robots.txt — turn off "Respect robots.txt exclusions" to crawl this page')
+  }
+
+  const startIsPrivate = isPrivateHost(start.hostname)
   const resources = new Map<string, SiteResource>()
   const redirectMap = new Map<string, string>()
   const maxResources = Math.min(10_000, options.maxPages * 50)
   const tmpDir = await mkdtemp(join(tmpdir(), 'draco-crawler-'))
-
-  if (blockedByRobots(start, robots)) {
-    throw new Error('Blocked by robots.txt — turn off "Respect robots.txt exclusions" to crawl this page')
-  }
 
   // Breadth-first, one depth at a time. Keeping the frontier as a level rather
   // than a single queue is what makes the fetches inside it safe to run
@@ -87,6 +88,7 @@ export async function crawlSite(
           headers: { accept: 'text/html,application/xhtml+xml', 'user-agent': 'DracoSiteGrabber/0.1' },
           signal,
           timeoutMs: 30_000,
+          allowPrivate: startIsPrivate,
           pinHost: options.stayOnHost ? start.host : undefined
         }).catch(() => null)
         if (!response) return
@@ -263,12 +265,14 @@ async function discoverSubAssets(
     })
     .slice(0, MAX_SUB_ASSET_SCANS)
 
+  const startIsPrivate = isPrivateHost(start.hostname)
   await mapConcurrent(candidates, PAGE_CONCURRENCY, async (resource) => {
     if (signal?.aborted || resources.size >= maxResources) return
     const response = await fetchGuarded(resource.url, {
       headers: { 'user-agent': 'DracoSiteGrabber/0.1' },
       signal,
       timeoutMs: 20_000,
+      allowPrivate: startIsPrivate,
       pinHost: options.stayOnHost ? start.host : undefined
     }).catch(() => null)
     if (!response) return

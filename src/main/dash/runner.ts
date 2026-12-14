@@ -59,9 +59,9 @@ export class MpdRunner implements Runner {
         this.task.eta = null
         this.context.onFinished(this.task, null)
       } else {
+        if (this.outputPath) await rm(this.outputPath, { force: true }).catch(() => {})
+        this.outputPath = null
         if (this.policyError) {
-          if (this.outputPath) await rm(this.outputPath, { force: true }).catch(() => {})
-          this.outputPath = null
           this.task.received = 0
           this.task.segments = []
         }
@@ -156,6 +156,7 @@ export class MpdRunner implements Runner {
     this.task.mimeType = 'video/mp4'
     this.task.resumable = false
     await this.context.onProbed?.(this.task)
+    if (this.controller.signal.aborted) throw new Error('Cancelled')
 
     this.task.detail = 'Preparing media engine…'
     this.context.onUpdate(this.task)
@@ -164,7 +165,7 @@ export class MpdRunner implements Runner {
         ? `Fetching ffmpeg${progress.percent === null ? '…' : ` ${Math.round(progress.percent)}%`}`
         : 'Unpacking ffmpeg…'
       this.context.onUpdate(this.task)
-    })
+    }, this.controller.signal)
     if (this.controller.signal.aborted) throw new Error('Cancelled')
     this.assertSupportedPolicy()
 
@@ -218,6 +219,10 @@ export class MpdRunner implements Runner {
 
   private runFfmpeg(ffmpegPath: string, url: string, outputPath: string): Promise<void> {
     return new Promise((resolve, reject) => {
+      if (this.controller.signal.aborted) {
+        reject(new Error('Cancelled'))
+        return
+      }
       this.assertSupportedPolicy()
       const args = ['-y', '-nostdin', '-hide_banner', '-loglevel', 'error']
       // httpproxy: ffmpeg's TLS layer tunnels https through -http_proxy with
@@ -254,7 +259,11 @@ export class MpdRunner implements Runner {
       })
 
       const onAbort = (): void => this.killChild()
-      this.controller.signal.addEventListener('abort', onAbort, { once: true })
+      if (this.controller.signal.aborted) {
+        this.killChild()
+      } else {
+        this.controller.signal.addEventListener('abort', onAbort, { once: true })
+      }
       let processError: Error | null = null
       child.on('error', (error) => { processError = error })
       child.on('close', async (code) => {

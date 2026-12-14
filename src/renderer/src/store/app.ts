@@ -248,15 +248,20 @@ export const useApp = create<AppState>((set, get) => ({
           // paused list, or one whose only running task is a torrent between
           // pieces, now costs nothing at all.
           let changed = false
+          let statusChanged = false
           const tasks = state.tasks.map((task) => {
             const update = byId.get(task.id)
             if (update) recordSpeed(update.id, update.speed)
             if (!update || !progressDiffers(task, update)) return task
             changed = true
+            if (task.status !== update.status) statusChanged = true
             return { ...task, ...update }
           })
 
-          return changed ? { tasks } : {}
+          if (!changed) return {}
+          return statusChanged
+            ? { tasks, taskListVersion: state.taskListVersion + 1 }
+            : { tasks }
         })
       })
 

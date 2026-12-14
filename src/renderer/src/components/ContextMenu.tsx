@@ -77,7 +77,7 @@ export default function ContextMenu({
       ref={menu}
       onMouseDown={(event) => event.stopPropagation()}
       onContextMenu={(event) => event.preventDefault()}
-      className="fixed z-[95] min-w-[200px] py-1 rounded-lg bg-raised border border-line-strong
+      className="fixed z-[95] min-w-[200px] max-h-[calc(100vh-12px)] overflow-y-auto py-1 rounded-lg bg-raised border border-line-strong
                  shadow-[0_18px_50px_rgba(0,0,0,0.6)] fade-up"
       style={{ left: pos.x, top: pos.y }}
     >

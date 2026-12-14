@@ -66,7 +66,7 @@ export async function resolveHtmlPageMedia(
       try {
         // Embedded frames are page-chosen, so the session's cookies stay home.
         return {
-          ...(await fetchHtmlPage(target.url, headers, target.referer, false)),
+          ...(await fetchHtmlPage(target.url, headers, target.referer, false, rootIsPrivate)),
           depth: target.depth
         }
       } catch {
@@ -95,7 +95,7 @@ export async function resolveHtmlPageMedia(
   const variants = await mapConcurrent(
     ordered.filter((variant) => rootIsPrivate || !isPrivateHost(new URL(variant.url).hostname)).slice(0, 50),
     8,
-    (variant) => inspectAsset(variant, pageUrl, headers)
+    (variant) => inspectAsset(variant, pageUrl, headers, rootIsPrivate)
   )
   const reachable = variants.filter((variant): variant is MediaVariant => variant !== null)
   if (reachable.length === 0) {
@@ -114,7 +114,8 @@ async function fetchHtmlPage(
   url: string,
   headers: RequestHeaders | undefined,
   referer: string | undefined,
-  withCredentials = true
+  withCredentials = true,
+  allowPrivate?: boolean
 ): Promise<{ html: string; url: string }> {
   const response = await fetchGuarded(url, {
     headers: {
@@ -123,11 +124,16 @@ async function fetchHtmlPage(
       ...(referer ? { referer } : {}),
       ...(withCredentials && headers?.cookie ? { cookie: headers.cookie } : {})
     },
-    timeoutMs: 30_000
+    timeoutMs: 30_000,
+    ...(allowPrivate !== undefined ? { allowPrivate } : {})
   })
-  if (!response.ok) throw new Error(`Page inspection failed with HTTP ${response.status}`)
+  if (!response.ok) {
+    await response.body?.cancel().catch(() => {})
+    throw new Error(`Page inspection failed with HTTP ${response.status}`)
+  }
   const type = response.headers.get('content-type') ?? ''
   if (!/text\/html|application\/xhtml\+xml/i.test(type)) {
+    await response.body?.cancel().catch(() => {})
     throw new Error('The address is not an HTML media page')
   }
   const html = await readResponseText(response, MAX_HTML_BYTES)
@@ -405,17 +411,24 @@ function decodeHtml(value: string): string {
     .replace(/&#39;|&apos;/gi, "'")
     .replace(/&lt;/gi, '<')
     .replace(/&gt;/gi, '>')
-    .replace(/&#(\d+);/g, (_whole, code: string) => String.fromCodePoint(Number(code)))
-    .replace(/&#x([0-9a-f]+);/gi, (_whole, code: string) => String.fromCodePoint(parseInt(code, 16)))
+    .replace(/&#(\d+);/g, (whole, code: string) => {
+      const n = Number(code)
+      return n >= 0 && n <= 0x10ffff ? String.fromCodePoint(n) : whole
+    })
+    .replace(/&#x([0-9a-f]+);/gi, (whole, code: string) => {
+      const n = parseInt(code, 16)
+      return n >= 0 && n <= 0x10ffff ? String.fromCodePoint(n) : whole
+    })
 }
 
 async function inspectAsset(
   variant: MediaVariant,
   pageUrl: string,
-  headers: RequestHeaders | undefined
+  headers: RequestHeaders | undefined,
+  allowPrivate: boolean
 ): Promise<MediaVariant | null> {
   try {
-    return await requestAssetInfo(variant, variant.url, pageUrl, headers)
+    return await requestAssetInfo(variant, variant.url, pageUrl, headers, allowPrivate)
   } catch (error) {
     // Some old sites still advertise HTTPS on a media host whose certificate
     // has expired while the exact same resource remains available over HTTP.
@@ -424,7 +437,7 @@ async function inspectAsset(
     if (!variant.url.startsWith('https:') || !isTlsFailure(error)) return null
     try {
       const fallback = 'http:' + variant.url.slice('https:'.length)
-      const inspected = await requestAssetInfo(variant, fallback, pageUrl, headers)
+      const inspected = await requestAssetInfo(variant, fallback, pageUrl, headers, allowPrivate)
       return { ...inspected, label: `${inspected.label} · HTTP fallback` }
     } catch {
       return null
@@ -436,7 +449,8 @@ async function requestAssetInfo(
   variant: MediaVariant,
   url: string,
   pageUrl: string,
-  headers: RequestHeaders | undefined
+  headers: RequestHeaders | undefined,
+  allowPrivate: boolean
 ): Promise<MediaVariant> {
   // The asset address was declared by the page, so it is probed without the
   // session's cookies - the probe exists to learn a size and a container, and
@@ -445,16 +459,22 @@ async function requestAssetInfo(
   let response = await fetchGuarded(url, {
     method: 'HEAD',
     headers: requestHeaders,
-    timeoutMs: 20_000
+    timeoutMs: 20_000,
+    allowPrivate
   })
+  await response.body?.cancel().catch(() => {})
 
   if (!response.ok || !positiveLength(response.headers.get('content-length'))) {
     response = await fetchGuarded(url, {
       headers: { ...requestHeaders, range: 'bytes=0-0' },
-      timeoutMs: 20_000
+      timeoutMs: 20_000,
+      allowPrivate
     })
-    if (!response.ok) throw new Error(`Asset returned HTTP ${response.status}`)
-    await response.body?.cancel()
+    if (!response.ok) {
+      await response.body?.cancel().catch(() => {})
+      throw new Error(`Asset returned HTTP ${response.status}`)
+    }
+    await response.body?.cancel().catch(() => {})
   }
 
   const rangeTotal = /\/(\d+)$/.exec(response.headers.get('content-range') ?? '')?.[1]

@@ -1,4 +1,5 @@
 import { spawn, type ChildProcess } from 'node:child_process'
+import { StringDecoder } from 'node:string_decoder'
 import { createHash, randomUUID } from 'node:crypto'
 import { mkdir, open, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -68,8 +69,14 @@ function decodeHtmlEntities(value: string): string {
     .replace(/&gt;/gi, '>')
     .replace(/&quot;/gi, '"')
     .replace(/&#39;|&apos;/gi, "'")
-    .replace(/&#x([0-9a-f]+);/gi, (_, hex: string) => String.fromCodePoint(parseInt(hex, 16)))
-    .replace(/&#(\d+);/g, (_, dec: string) => String.fromCodePoint(parseInt(dec, 10)))
+    .replace(/&#x([0-9a-f]+);/gi, (whole, hex: string) => {
+      const code = parseInt(hex, 16)
+      return code >= 0 && code <= 0x10ffff ? String.fromCodePoint(code) : whole
+    })
+    .replace(/&#(\d+);/g, (whole, dec: string) => {
+      const code = parseInt(dec, 10)
+      return code >= 0 && code <= 0x10ffff ? String.fromCodePoint(code) : whole
+    })
 }
 
 function extractMetaContent(html: string, property: string): string | null {
@@ -358,43 +365,54 @@ export function streamInstagramProfile(
           pending.push(asset.variant)
         }
 
-        const drainFile = async (finalRead: boolean): Promise<void> => {
-          if (reading && !finalRead) return
-          reading = true
+        const decoder = new StringDecoder('utf8')
+        let drainChain: Promise<void> = Promise.resolve()
+        let closed = false
+
+        const runDrain = async (finalRead: boolean): Promise<void> => {
+          if (!finalRead && closed) return
+          let fh: Awaited<ReturnType<typeof open>> | null = null
           try {
-            let fh: Awaited<ReturnType<typeof open>> | null = null
-            try {
-              fh = await open(outFile, 'r')
-              const info = await fh.stat()
-              if (info.size > readOffset) {
-                const length = info.size - readOffset
-                const buf = Buffer.alloc(length)
-                const { bytesRead } = await fh.read(buf, 0, length, readOffset)
-                readOffset += bytesRead
-                if (bytesRead > 0) {
-                  idleTimer.refresh()
-                  const text = remainder + buf.subarray(0, bytesRead).toString('utf8')
-                  const lines = text.split(/\r?\n/)
-                  remainder = finalRead ? '' : (lines.pop() ?? '')
-                  for (const line of lines) consumeLine(line)
-                }
-              } else if (finalRead && remainder.trim()) {
-                consumeLine(remainder)
-                remainder = ''
+            fh = await open(outFile, 'r')
+            const info = await fh.stat()
+            if (info.size > readOffset) {
+              const length = info.size - readOffset
+              const buf = Buffer.alloc(length)
+              const { bytesRead } = await fh.read(buf, 0, length, readOffset)
+              readOffset += bytesRead
+              if (bytesRead > 0) {
+                idleTimer.refresh()
+                const chunk = decoder.write(buf.subarray(0, bytesRead))
+                const text = remainder + chunk + (finalRead ? decoder.end() : '')
+                const lines = text.split(/\r?\n/)
+                remainder = finalRead ? '' : (lines.pop() ?? '')
+                for (const line of lines) consumeLine(line)
               }
-            } catch (err) {
-              if ((err as NodeJS.ErrnoException).code !== 'ENOENT') {
-                log.warn(`failed reading instagram stream file: ${String(err)}`)
-              }
-            } finally {
-              await fh?.close()
+            } else if (finalRead) {
+              const tail = remainder + decoder.end()
+              remainder = ''
+              if (tail.trim()) consumeLine(tail)
             }
-            if (!finalRead && pending.length > 0) {
-              emit('fetching')
+          } catch (err) {
+            if ((err as NodeJS.ErrnoException).code !== 'ENOENT') {
+              log.warn(`failed reading instagram stream file: ${String(err)}`)
             }
           } finally {
-            reading = false
+            await fh?.close()
           }
+          if (!finalRead && !closed && pending.length > 0) {
+            emit('fetching')
+          }
+        }
+
+        const drainFile = (finalRead: boolean): Promise<void> => {
+          if (reading && !finalRead) return drainChain
+          if (finalRead) closed = true
+          reading = true
+          drainChain = drainChain
+            .then(() => runDrain(finalRead))
+            .finally(() => { reading = false })
+          return drainChain
         }
 
         const idleTimer = setTimeout(() => killTree(proc), 180_000)

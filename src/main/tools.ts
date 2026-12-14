@@ -99,8 +99,8 @@ async function statusOf(id: ToolId, checkLatest: boolean): Promise<ToolStatus> {
 
 /** Fetches the current build of one tool, replacing Draco's own copy. */
 export async function updateTool(id: ToolId): Promise<ToolStatus> {
+  if (!Object.hasOwn(TOOLS, id)) throw new Error(`Unknown tool: ${id}`)
   const tool = TOOLS[id]
-  if (!tool) throw new Error(`Unknown tool: ${id}`)
 
   const before = await statusOf(id, false)
   if (before.path && !before.managed) {

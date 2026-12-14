@@ -71,6 +71,7 @@ import {
   createHandoffWindow,
   createMainWindow,
   createSplashWindow,
+  getMainWindow,
   progressWindowTaskIds,
   send,
   sendSplash,
@@ -444,7 +445,7 @@ async function main(): Promise<void> {
     })
   }
 
-  registerIpc(ctx)
+  disposeIpc = registerIpc(ctx)
   ipcMain.handle('bootstrap:retry', () => void runBootstrap())
   ipcMain.handle('bootstrap:continue', () => {
     if (state.error?.canContinue) finish()
@@ -811,7 +812,7 @@ const HOST_REPLY_TTL_MS = 5 * 60_000
 const HOST_REPLY_CACHE_MAX = 512
 
 function hostMessageCanMutate(type: HostMessage['type']): boolean {
-  return type === 'download' || type === 'downloadBatch' || type === 'youtube' || type === 'media'
+  return type === 'download' || type === 'downloadBatch' || type === 'youtube' || type === 'media' || type === 'grabPage'
 }
 
 function pruneHostReplyCache(now: number): void {
@@ -1156,6 +1157,7 @@ async function handleHostMessageOnce(ctx: AppContext, message: HostMessage): Pro
 
     case 'grabPage': {
       try {
+        validateUrl(message.pageUrl, { allowPrivate: false })
         const result = await ctx.siteProjects.createFromSnapshot({
           pageUrl: message.pageUrl,
           pageTitle: message.pageTitle,
@@ -1240,6 +1242,7 @@ function quit(): void {
 }
 
 let shutdownStarted = false
+let disposeIpc: (() => Promise<void>) | null = null
 
 app.on('before-quit', (event) => {
   if (shutdownStarted) return
@@ -1267,6 +1270,7 @@ async function shutdown(): Promise<void> {
   clipboardWatcher?.stop()
   ctx?.scheduler.stop()
   ctx?.siteProjects.dispose()
+  await disposeIpc?.().catch((error) => log.error('ipc dispose failed', error))
   let managerError: unknown = null
   try {
     await ctx?.manager.shutdown()
@@ -1283,9 +1287,9 @@ async function shutdown(): Promise<void> {
 }
 
 app.on('window-all-closed', () => {
-  // The tray keeps the app alive on Windows; closing the window is not quitting
-  // unless the user turned that off.
-  if (!getSettingsSafe()?.closeToTray) quit()
+  // If the main window was never created (e.g. user closed the splash window
+  // during a failed bootstrap), there is no tray icon to keep Draco reachable.
+  if (!getMainWindow() || !getSettingsSafe()?.closeToTray) quit()
 })
 
 function getSettingsSafe(): ReturnType<typeof getSettings> | null {

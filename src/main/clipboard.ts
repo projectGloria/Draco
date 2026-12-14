@@ -34,6 +34,9 @@ export class ClipboardWatcher {
 
   start(): void {
     if (this.timer) return
+    // Refresh lastSeen so URLs copied while monitoring was disabled are not
+    // retroactively ingested the moment monitoring is turned back on.
+    this.lastSeen = safeRead()
     this.timer = setInterval(() => this.tick(), POLL_MS)
     this.timer.unref?.()
   }
@@ -60,12 +63,10 @@ export class ClipboardWatcher {
     }
     const matches = current === url || (normalize ? normalize(current) === url : false)
     if (!matches) return
-    try {
-      clipboard.clear()
-      this.lastSeen = ''
-    } catch {
-      // Clipboard access can fail transiently on Windows; leave lastSeen alone.
-    }
+    // Keep `lastSeen` pinned to the current clipboard text instead of wiping
+    // the user's OS clipboard: the dismissed item will not be re-ingested until
+    // the clipboard changes to something else.
+    this.lastSeen = current
   }
 
   private tick(): void {

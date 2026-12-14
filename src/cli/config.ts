@@ -1,4 +1,5 @@
-import { readFile, rename, writeFile } from 'node:fs/promises'
+import { randomUUID } from 'node:crypto'
+import { readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { UsageError } from './args.ts'
 
@@ -119,7 +120,12 @@ export async function setConfigDir(path: string, dir: string): Promise<void> {
   let text = ''
   try { text = await readFile(path, 'utf8') }
   catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error }
-  const temporary = `${path}.${process.pid}.tmp`
-  await writeFile(temporary, withConfigDir(text, dir), 'utf8')
-  await rename(temporary, path)
+  const temporary = `${path}.${randomUUID()}.tmp`
+  try {
+    await writeFile(temporary, withConfigDir(text, dir), 'utf8')
+    await rename(temporary, path)
+  } catch (err) {
+    await rm(temporary, { force: true }).catch(() => {})
+    throw err
+  }
 }

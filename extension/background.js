@@ -676,7 +676,7 @@ async function takeOverDownload(item) {
     }
 
     const [cookie, tab] = await Promise.all([
-      cookieHeaderFor(url),
+      cookieHeaderFor(url, sourceTab ? { tab: sourceTab } : undefined),
       Promise.resolve(sourceTab)
     ])
 
@@ -984,9 +984,10 @@ async function sendUrls(urls, referer) {
   }
 
   // One link asks where to save it, the way IDM does.
+  const senderHint = referer ? { url: referer } : undefined
   if (unique.length === 1) {
     const url = unique[0]
-    const cookie = await cookieHeaderFor(url)
+    const cookie = await cookieHeaderFor(url, senderHint)
     const requestId = typeof newRequestId === 'function' ? newRequestId() : undefined
     const reply = await callHost({
       type: 'download',
@@ -1014,7 +1015,7 @@ async function sendUrls(urls, referer) {
   const capped = unique.slice(0, MAX_BATCH_ITEMS)
   const items = await Promise.all(
     capped.map(async (url) => {
-      const cookie = await cookieHeaderFor(url)
+      const cookie = await cookieHeaderFor(url, senderHint)
       return { url, ...(cookie ? { cookie } : {}) }
     })
   )
@@ -1251,13 +1252,16 @@ chrome.webRequest.onHeadersReceived.addListener(
 chrome.tabs.onRemoved.addListener((tabId) => {
   clearTimeout(indicatorTimers.get(tabId))
   indicatorTimers.delete(tabId)
+  linkClickTimestamps.delete(tabId)
   // The per-tab serialisation chain outlived the tab it was serialising for.
   tabLocks.delete(tabId)
   void chrome.storage.session.remove(`media_${tabId}`)
 })
 chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
   if (changeInfo.status === 'loading') {
-    chrome.storage.session.remove(`media_${tabId}`)
+    const prev = tabLocks.get(tabId) || Promise.resolve()
+    const next = prev.then(() => chrome.storage.session.remove(`media_${tabId}`)).catch(() => {})
+    tabLocks.set(tabId, next)
     chrome.action.setBadgeText({ tabId, text: '' })
   }
 
@@ -1435,7 +1439,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           return
         }
 
-        const cookie = await cookieHeaderFor(best.mediaUrl)
+        const cookie = await cookieHeaderFor(best.mediaUrl, sender)
         const relatedMediaUrls = list
           .filter((item) => item.kind === 'hls' && item.mediaUrl !== best.mediaUrl)
           .map((item) => item.mediaUrl)
@@ -1477,7 +1481,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           sendResponse({ ok: false, error: 'Draco is offline, paused, or excluded on this page' })
           return
         }
-        if (/(^|\.)(x\.com|twitter\.com)$/i.test(new URL(tab?.url ?? 'about:blank').hostname)) {
+        if (/(^|\.)(x\.com|twitter\.com)$/i.test(new URL(tab?.url || 'about:blank').hostname)) {
           const page = new URL(tab.url)
           const match = /^\/(?:[A-Za-z0-9_]{1,15}|i(?:\/web)?)\/status\/\d+(?:\/|$)/i.exec(page.pathname)
           if (!match) {
@@ -1485,7 +1489,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             return
           }
           const postUrl = `${page.origin}${match[0].replace(/\/$/, '')}`
-          const cookie = await cookieHeaderFor(postUrl)
+          const cookie = await cookieHeaderFor(postUrl, sender.tab ? sender : (tab ? { tab } : undefined))
           const reply = await callHost({
             type: 'media', pageUrl: postUrl, pageTitle: '', mediaUrl: postUrl,
             kind: 'file', referer: postUrl, cookie: cookie || undefined,
@@ -1494,7 +1498,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           sendResponse(reply.ok ? { ok: true } : { ok: false, error: reply.error })
           return
         }
-        const cookie = await cookieHeaderFor(message.mediaUrl)
+        const cookie = await cookieHeaderFor(message.mediaUrl, sender.tab ? sender : (tab ? { tab } : undefined))
         const captured = (await getMedia(tab?.id)).find((item) => item.mediaUrl === message.mediaUrl)
         const relatedMediaUrls = (await getMedia(tab?.id))
           .filter((item) => item.kind === 'hls' && item.mediaUrl !== message.mediaUrl)

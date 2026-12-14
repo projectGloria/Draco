@@ -1,4 +1,5 @@
 import { spawn, type ChildProcess } from 'node:child_process'
+import { StringDecoder } from 'node:string_decoder'
 import { randomUUID } from 'node:crypto'
 import { open, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -281,7 +282,11 @@ export async function resolveTwitterProfile(
     profile.url
   ]
 
-  const child = spawn(exe, args, { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] })
+  const child = spawn(exe, args, {
+    windowsHide: true,
+    stdio: ['ignore', 'pipe', 'pipe'],
+    env: { ...process.env, PYTHONIOENCODING: 'utf-8', PYTHONUNBUFFERED: '1' }
+  })
   const variants: MediaVariant[] = []
   const seen = new Set<string>()
   let displayName: string | null = null
@@ -507,46 +512,61 @@ export function streamTwitterProfile(
           })
         }
 
-        const drainFile = async (finalRead: boolean): Promise<void> => {
-          if (reading && !finalRead) return
-          reading = true
+        const decoder = new StringDecoder('utf8')
+        let drainChain: Promise<void> = Promise.resolve()
+        let closed = false
+        let timedOut = false
+
+        const runDrain = async (finalRead: boolean): Promise<void> => {
+          if (!finalRead && closed) return
+          let fh: Awaited<ReturnType<typeof open>> | null = null
           try {
-            let fh: Awaited<ReturnType<typeof open>> | null = null
-            try {
-              fh = await open(outFile, 'r')
-              const info = await fh.stat()
-              if (info.size > readOffset) {
-                const length = info.size - readOffset
-                const buf = Buffer.alloc(length)
-                const { bytesRead } = await fh.read(buf, 0, length, readOffset)
-                readOffset += bytesRead
-                if (bytesRead > 0) {
-                  idleTimer.refresh()
-                  const text = remainder + buf.subarray(0, bytesRead).toString('utf8')
-                  const lines = text.split(/\r?\n/)
-                  remainder = finalRead ? '' : (lines.pop() ?? '')
-                  for (const line of lines) consumeLine(line)
-                }
-              } else if (finalRead && remainder.trim()) {
-                consumeLine(remainder)
-                remainder = ''
+            fh = await open(outFile, 'r')
+            const info = await fh.stat()
+            if (info.size > readOffset) {
+              const length = info.size - readOffset
+              const buf = Buffer.alloc(length)
+              const { bytesRead } = await fh.read(buf, 0, length, readOffset)
+              readOffset += bytesRead
+              if (bytesRead > 0) {
+                idleTimer.refresh()
+                const chunk = decoder.write(buf.subarray(0, bytesRead))
+                const text = remainder + chunk + (finalRead ? decoder.end() : '')
+                const lines = text.split(/\r?\n/)
+                remainder = finalRead ? '' : (lines.pop() ?? '')
+                for (const line of lines) consumeLine(line)
               }
-            } catch (err) {
-              if ((err as NodeJS.ErrnoException).code !== 'ENOENT') {
-                log.warn(`failed reading twitter stream file: ${String(err)}`)
-              }
-            } finally {
-              await fh?.close()
+            } else if (finalRead) {
+              const tail = remainder + decoder.end()
+              remainder = ''
+              if (tail.trim()) consumeLine(tail)
             }
-            if (!finalRead && pending.length > 0) {
-              emit('fetching')
+          } catch (err) {
+            if ((err as NodeJS.ErrnoException).code !== 'ENOENT') {
+              log.warn(`failed reading twitter stream file: ${String(err)}`)
             }
           } finally {
-            reading = false
+            await fh?.close()
+          }
+          if (!finalRead && !closed && pending.length > 0) {
+            emit('fetching')
           }
         }
 
-        const idleTimer = setTimeout(() => killTree(proc), 180_000)
+        const drainFile = (finalRead: boolean): Promise<void> => {
+          if (reading && !finalRead) return drainChain
+          if (finalRead) closed = true
+          reading = true
+          drainChain = drainChain
+            .then(() => runDrain(finalRead))
+            .finally(() => { reading = false })
+          return drainChain
+        }
+
+        const idleTimer = setTimeout(() => {
+          timedOut = true
+          killTree(proc)
+        }, 180_000)
         const pollTimer = setInterval(() => {
           void drainFile(false)
         }, 200)
@@ -574,7 +594,13 @@ export function streamTwitterProfile(
               return
             }
             if (limitReached) {
-              emit('done')
+              emit('done', {
+              warning: timedOut
+                ? 'Stopped after Twitter/X stopped responding; showing partial results.'
+                : code !== 0
+                  ? `Only part of @${profile.username} could be listed (gallery-dl exited with ${code}).`
+                  : undefined
+            })
               resolve()
               return
             }
@@ -591,7 +617,13 @@ export function streamTwitterProfile(
               resolve()
               return
             }
-            emit('done')
+            emit('done', {
+              warning: timedOut
+                ? 'Stopped after Twitter/X stopped responding; showing partial results.'
+                : code !== 0
+                  ? `Only part of @${profile.username} could be listed (gallery-dl exited with ${code}).`
+                  : undefined
+            })
             resolve()
           })
         })

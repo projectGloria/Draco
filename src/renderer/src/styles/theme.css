@@ -47,6 +47,8 @@
   --accent-line: rgba(56, 189, 248, 0.35);
   --grad: linear-gradient(135deg, var(--accent), var(--accent-2));
 
+  --field-bg: rgba(255, 255, 255, 0.04);
+
   /* One place to change the table's rhythm. */
   --row-h: 30px;
 }
@@ -61,10 +63,29 @@
   --color-ink: #101828;
   --color-muted: #475467;
   --color-faint: #667085;
+  --field-bg: rgba(15, 23, 42, 0.04);
 }
 
-:root[data-theme='light'] [class*='bg-white/'] {
-  background-color: rgba(15, 23, 42, 0.045) !important;
+/*
+ * Light-theme equivalents for dark-oriented translucent white surfaces.
+ * Intentionally excludes `hover:bg-white/...` and avoids `!important` so
+ * interactive hover states and inline active accent backgrounds still work.
+ */
+:root[data-theme='light'] [class~='bg-white/[0.02]'],
+:root[data-theme='light'] [class~='bg-white/[0.03]'],
+:root[data-theme='light'] [class~='bg-white/[0.04]'],
+:root[data-theme='light'] [class~='bg-white/[0.05]'],
+:root[data-theme='light'] [class~='bg-white/[0.06]'],
+:root[data-theme='light'] [class~='bg-white/[0.07]'],
+:root[data-theme='light'] [class~='bg-white/[0.08]'],
+:root[data-theme='light'] [class~='bg-white/[0.1]'],
+:root[data-theme='light'] [class~='bg-white/5'],
+:root[data-theme='light'] [class~='bg-white/10'] {
+  background-color: rgba(15, 23, 42, 0.045);
+}
+
+:root[data-theme='light'] [class*='hover:bg-white/']:hover {
+  background-color: rgba(15, 23, 42, 0.075);
 }
 
 :root[data-theme='light'] ::-webkit-scrollbar-thumb {
@@ -172,7 +193,7 @@ textarea {
  */
 .field {
   width: 100%;
-  background: rgba(255, 255, 255, 0.04);
+  background: var(--field-bg);
   border: 1px solid var(--color-line);
   border-radius: 8px;
   padding: 7px 10px;

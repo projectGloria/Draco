@@ -803,8 +803,11 @@ export function createSession(config: SessionConfig): Session {
           break
         }
         const group = folderName(resolved.title)
-        const target = resolved.profileFolder
-          ? join(dir, 'Instagram', group)
+        const profileParts = resolved.profileFolder
+          ? resolved.profileFolder.split(/[\\/]+/).filter(Boolean).map((part) => folderName(part))
+          : []
+        const target = profileParts.length > 0
+          ? join(dir, ...(profileParts.length === 1 ? ['Instagram', profileParts[0]] : profileParts))
           : picked.length > 1
             ? join(dir, group)
             : dir

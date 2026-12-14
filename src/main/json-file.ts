@@ -2,6 +2,22 @@ import { randomUUID } from 'node:crypto'
 import { mkdir, open, readFile, rename, rm, stat } from 'node:fs/promises'
 import { dirname } from 'node:path'
 
+const TRANSIENT_RENAME_CODES = new Set(['EPERM', 'EACCES', 'EBUSY'])
+
+async function renameWithRetry(src: string, dest: string, attempts = 6): Promise<void> {
+  let delayMs = 25
+  for (let i = 0; ; i++) {
+    try {
+      await rename(src, dest)
+      return
+    } catch (err: any) {
+      if (i + 1 >= attempts || !err || !TRANSIENT_RENAME_CODES.has(err.code)) throw err
+      await new Promise((r) => setTimeout(r, delayMs))
+      delayMs = Math.min(400, delayMs * 2)
+    }
+  }
+}
+
 /** The tail of each file's write queue. Different files remain independent. */
 const tails = new Map<string, Promise<void>>()
 const lastBackupAt = new Map<string, number>()
@@ -38,7 +54,7 @@ async function writePayload(path: string, payload: string, backupMode: 'previous
   try {
     await writeSynced(tmp, payload)
     if (backupMode === 'previous') await preserveBackup(path)
-    await rename(tmp, path)
+    await renameWithRetry(tmp, path)
     if (backupMode === 'replace') await writeBackup(path, payload, true)
     else await ensureFirstBackup(path, payload)
   } catch (error) {
@@ -87,7 +103,7 @@ async function writeBackup(path: string, payload: string, required = false): Pro
   const tmp = `${path}.${randomUUID()}.bak.tmp`
   try {
     await writeSynced(tmp, payload)
-    await rename(tmp, path + '.bak')
+    await renameWithRetry(tmp, path + '.bak')
     lastBackupAt.set(path, Date.now())
     knownBackup.add(path)
   } catch (error) {

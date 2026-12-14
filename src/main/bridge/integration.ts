@@ -132,12 +132,13 @@ export async function registerAll(includeChromium = true): Promise<IntegrationSt
   const paths = getPaths()
   const result = { chrome: false, edge: false, brave: false, opera: false, vivaldi: false, firefox: false }
 
+  const regExe = join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'reg.exe')
   for (const [browser, key] of Object.entries(REGISTRY_KEYS) as [
     keyof typeof REGISTRY_KEYS,
     string
   ][]) {
     if (browser !== 'firefox' && !includeChromium) continue
-    const { code } = await run('reg', [
+    const { code } = await run(regExe, [
       'add',
       key,
       '/ve',
@@ -159,11 +160,12 @@ export async function checkRegistered(): Promise<IntegrationStatus['registered']
   const paths = getPaths()
   const result = { chrome: false, edge: false, brave: false, opera: false, vivaldi: false, firefox: false }
 
+  const regExe = join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'reg.exe')
   for (const [browser, key] of Object.entries(REGISTRY_KEYS) as [
     keyof typeof REGISTRY_KEYS,
     string
   ][]) {
-    const { code, stdout } = await run('reg', ['query', key, '/ve'])
+    const { code, stdout } = await run(regExe, ['query', key, '/ve'])
     // A stale key left behind by a move is worse than no key: it points the
     // browser at a manifest that is not there any more.
     const manifest = browser === 'firefox' ? paths.firefoxHostManifest : paths.hostManifest

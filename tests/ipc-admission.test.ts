@@ -164,7 +164,7 @@ it('rejects active renames without applying their description patch', async () =
   const task = createTask({ url: 'https://example.com/file.mp4', dir: 'C:\\Downloads', filename: 'file.mp4', description: 'Original' })
   task.status = 'downloading'
   f.tasks.push(task)
-  await rejects(f.call('tasks:update', task.id, { filename: 'changed.mp4', description: 'Changed' }), /Pause the download/)
+  await rejects(f.call('tasks:update', task.id, { filename: 'changed.mp4', description: 'Changed' }), /Wait until the download finishes/)
   strictEqual(task.description, 'Original')
 })
 

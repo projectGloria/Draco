@@ -1,4 +1,4 @@
-import { memo, useEffect, useMemo, useRef, useState } from 'react'
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { ClipboardItem, MediaVariant, NewDownload, PlaylistEntryInfo } from '@shared/types'
 import { useT } from '../i18n'
 import { formatEta } from '../lib/format'
@@ -172,6 +172,14 @@ export default function ProfileChannelDialog({
       setAdding(false)
     }
   }
+
+  const handleToggleCard = useCallback((index: number) => {
+    const cur = useProfileSessions.getState().sessions[key]?.selected ?? EMPTY_SET
+    const next = new Set(cur)
+    if (next.has(index)) next.delete(index)
+    else next.add(index)
+    setSelected(key, next)
+  }, [key, setSelected])
 
   const progressPct =
     limit && limit > 0 ? Math.min(100, Math.round((postCount / limit) * 100)) : null
@@ -384,15 +392,11 @@ export default function ProfileChannelDialog({
                   {visible.map(({ variant, index }) => (
                     <MediaGridCard
                       key={`${variant.url}-${index}`}
+                      index={index}
                       variant={variant}
                       isYouTube={isYouTube}
                       checked={selected.has(index)}
-                      onToggle={() => {
-                        const next = new Set(selected)
-                        if (next.has(index)) next.delete(index)
-                        else next.add(index)
-                        setSelected(key, next)
-                      }}
+                      onToggle={handleToggleCard}
                     />
                   ))}
                 </div>
@@ -528,16 +532,45 @@ export default function ProfileChannelDialog({
 
 const EMPTY_SET = new Set<number>()
 
+const visibilityCallbacks = new WeakMap<Element, () => void>()
+let sharedCardObserver: IntersectionObserver | null = null
+function observeCard(el: Element, onVisible: () => void): () => void {
+  if (!sharedCardObserver) {
+    sharedCardObserver = new IntersectionObserver(
+      (entries) => {
+        for (const entry of entries) {
+          if (!entry.isIntersecting) continue
+          const cb = visibilityCallbacks.get(entry.target)
+          if (cb) {
+            visibilityCallbacks.delete(entry.target)
+            sharedCardObserver?.unobserve(entry.target)
+            cb()
+          }
+        }
+      },
+      { rootMargin: '180px' }
+    )
+  }
+  visibilityCallbacks.set(el, onVisible)
+  sharedCardObserver.observe(el)
+  return () => {
+    visibilityCallbacks.delete(el)
+    sharedCardObserver?.unobserve(el)
+  }
+}
+
 const MediaGridCard = memo(function MediaGridCard({
+  index,
   variant,
   isYouTube,
   checked,
   onToggle
 }: {
+  index: number
   variant: MediaVariant
   isYouTube: boolean
   checked: boolean
-  onToggle(): void
+  onToggle(index: number): void
 }): React.ReactElement {
   const cardRef = useRef<HTMLButtonElement | null>(null)
   const [inView, setInView] = useState(false)
@@ -545,17 +578,7 @@ const MediaGridCard = memo(function MediaGridCard({
   useEffect(() => {
     const el = cardRef.current
     if (!el || inView) return
-    const observer = new IntersectionObserver(
-      (entries) => {
-        if (entries.some((e) => e.isIntersecting)) {
-          setInView(true)
-          observer.disconnect()
-        }
-      },
-      { rootMargin: '180px' }
-    )
-    observer.observe(el)
-    return () => observer.disconnect()
+    return observeCard(el, () => setInView(true))
   }, [inView])
 
   const ext = (variant.container ?? '').toLowerCase()
@@ -575,7 +598,7 @@ const MediaGridCard = memo(function MediaGridCard({
     <button
       ref={cardRef}
       type="button"
-      onClick={onToggle}
+      onClick={() => onToggle(index)}
       title={name}
       className={
         `group relative ${isYouTube ? 'aspect-video' : 'aspect-square'} rounded-lg overflow-hidden border text-left transition-all duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)] ` +

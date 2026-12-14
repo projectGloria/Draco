@@ -211,7 +211,10 @@ export default function DownloadTable({
     setFocusRow(next)
   }, [display.length])
 
+  const hideTable = Boolean(activePlatform && platformSessions.length > 0 && rows.length === 0)
+
   useEffect(() => {
+    if (hideTable) return
     const element = body.current
     if (!element) return
     const update = (): void => setViewport((current) => ({
@@ -223,7 +226,7 @@ export default function DownloadTable({
     const observer = new ResizeObserver(update)
     observer.observe(element)
     return () => observer.disconnect()
-  }, [])
+  }, [hideTable])
 
   /* ---------------------------------------------------------------- */
   /* Column resizing                                                   */
@@ -797,7 +800,7 @@ export default function DownloadTable({
           onAdd={onAddPlatform ? () => onAddPlatform(activePlatform) : undefined}
         />
       )}
-      {activePlatform && platformSessions.length > 0 && rows.length === 0 ? (
+      {hideTable ? (
         <div className="flex-1 min-h-0" />
       ) : (
       <div
@@ -1444,7 +1447,7 @@ function EmptyState({
               <Icon className="w-7 h-7" />
             </div>
             <span
-              className="absolute -right-1.5 -bottom-1.5 w-6 h-6 rounded-full grid place-items-center text-white shadow-sm border-2 border-[var(--bg-0)]"
+              className="absolute -right-1.5 -bottom-1.5 w-6 h-6 rounded-full grid place-items-center text-white shadow-sm border-2 border-[var(--color-ground)]"
               style={{ background: 'var(--accent)' }}
             >
               <PlusIcon className="w-3.5 h-3.5" />

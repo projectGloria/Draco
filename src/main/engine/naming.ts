@@ -237,13 +237,33 @@ export async function discardReservedPath(path: string): Promise<void> {
   }
 }
 
+const TRANSIENT_RENAME_CODES = new Set(['EPERM', 'EACCES', 'EBUSY'])
+
+/**
+ * Retries `fs.rename` on transient Windows file-lock errors (e.g. Defender
+ * real-time scanning or Search Indexer holding a freshly closed file handle).
+ */
+export async function renameWithRetry(src: string, dest: string, attempts = 6): Promise<void> {
+  let delayMs = 25
+  for (let i = 0; ; i++) {
+    try {
+      await rename(src, dest)
+      return
+    } catch (err: any) {
+      if (i + 1 >= attempts || !err || !TRANSIENT_RENAME_CODES.has(err.code)) throw err
+      await new Promise((r) => setTimeout(r, delayMs))
+      delayMs = Math.min(400, delayMs * 2)
+    }
+  }
+}
+
 /**
  * Moves a file, falling back to a copy-and-delete if the source and destination
  * are on different drives (which throws EXDEV on rename).
  */
 export async function moveFile(src: string, dest: string): Promise<void> {
   try {
-    await rename(src, dest)
+    await renameWithRetry(src, dest)
   } catch (err: any) {
     if (err && err.code === 'EXDEV') {
       await copyAcrossVolumes(src, dest)
@@ -260,7 +280,7 @@ export async function copyAcrossVolumes(src: string, dest: string): Promise<void
   const partial = `${dest}.dracodl.${randomUUID()}.tmp`
   try {
     await copyFile(src, partial)
-    await rename(partial, dest)
+    await renameWithRetry(partial, dest)
   } catch (err) {
     await unlink(partial).catch(() => {})
     throw err

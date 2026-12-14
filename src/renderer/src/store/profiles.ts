@@ -199,15 +199,30 @@ function schedulePersist(sessions: Record<string, ProfileSession>): void {
   }, 250)
 }
 
+const terminatedSessions = new Set<string>()
+function markTerminated(sessionId: string): void {
+  terminatedSessions.add(sessionId)
+  buffered.delete(sessionId)
+  if (terminatedSessions.size > 200) {
+    const oldest = terminatedSessions.values().next().value
+    if (oldest) terminatedSessions.delete(oldest)
+  }
+}
+
 function ensureGlobalListener(): void {
   if (listenerInstalled) return
   listenerInstalled = true
   window.api.onProfileProgress((event) => {
+    if (terminatedSessions.has(event.sessionId)) return
     const key = sessionToKey.get(event.sessionId)
     if (!key) {
       const list = buffered.get(event.sessionId) ?? []
       list.push(event)
       buffered.set(event.sessionId, list)
+      if (buffered.size > 32) {
+        const oldest = buffered.keys().next().value
+        if (oldest) buffered.delete(oldest)
+      }
       return
     }
     useProfileSessions.getState().applyProgress(event)
@@ -244,6 +259,7 @@ export const useProfileSessions = create<ProfileStore>((set, get) => ({
     const prev = get().sessions[key]
     if (prev?.sessionId) {
       sessionToKey.delete(prev.sessionId)
+      markTerminated(prev.sessionId)
       void window.api.stopProfileStream(prev.sessionId)
     }
 
@@ -278,8 +294,8 @@ export const useProfileSessions = create<ProfileStore>((set, get) => ({
       .startProfileStream(url, limit)
       .then(({ sessionId, profile: resolvedProfile }) => {
         if (requestTokens.get(key) !== token) {
+          markTerminated(sessionId)
           void window.api.stopProfileStream(sessionId)
-          buffered.delete(sessionId)
           return
         }
         sessionToKey.set(sessionId, key)
@@ -327,10 +343,15 @@ export const useProfileSessions = create<ProfileStore>((set, get) => ({
 
   stopFetch(key) {
     const cur = get().sessions[key]
-    if (!cur?.sessionId) return
-    const activeId = cur.sessionId
-    sessionToKey.delete(activeId)
-    void window.api.stopProfileStream(activeId)
+    if (!cur || cur.status !== 'fetching') return
+    // Invalidate any pending startProfileStream promise even before sessionId arrives.
+    requestTokens.set(key, (requestTokens.get(key) ?? 0) + 1)
+    if (cur.sessionId) {
+      const activeId = cur.sessionId
+      sessionToKey.delete(activeId)
+      markTerminated(activeId)
+      void window.api.stopProfileStream(activeId)
+    }
     set((state) => {
       const entry = state.sessions[key]
       if (!entry) return state
@@ -347,6 +368,7 @@ export const useProfileSessions = create<ProfileStore>((set, get) => ({
     const cur = get().sessions[key]
     if (cur?.sessionId) {
       sessionToKey.delete(cur.sessionId)
+      markTerminated(cur.sessionId)
       void window.api.stopProfileStream(cur.sessionId)
     }
     requestTokens.delete(key)
@@ -377,6 +399,7 @@ export const useProfileSessions = create<ProfileStore>((set, get) => ({
     if (!key) return
     if (event.status !== 'fetching') {
       sessionToKey.delete(event.sessionId)
+      markTerminated(event.sessionId)
     }
     set((state) => {
       const cur = state.sessions[key]
@@ -403,7 +426,7 @@ export const useProfileSessions = create<ProfileStore>((set, get) => ({
           updatedAt: Date.now()
         }
       }
-      if (event.status !== 'fetching' || event.added.length > 0) {
+      if (event.status !== 'fetching') {
         schedulePersist(next)
       }
       return { sessions: next }

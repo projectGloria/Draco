@@ -22,7 +22,10 @@ export async function resolveSuno(
         ...(headers?.referer ? { referer: headers.referer } : {})
       }
     })
-    if (!response.ok) throw new Error(`Suno returned HTTP ${response.status}`)
+    if (!response.ok) {
+      await response.body?.cancel().catch(() => {})
+      throw new Error(`Suno returned HTTP ${response.status}`)
+    }
     // A /s/ share link redirects to the song's UUID. The silent og:audio
     // placeholder must fall back to that final UUID rather than the share ID.
     const finalUrl = response.url || pageUrl

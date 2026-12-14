@@ -116,7 +116,7 @@ function ClipboardRow({
           {item.kind === 'instagram-profile' ? t('details') : 'Download'}
         </button>
         <button
-          className="w-8 h-8 rounded-lg grid place-items-center text-faint hover:text-danger hover:bg-white/[0.06]"
+          className="w-8 h-8 rounded-lg grid place-items-center text-faint hover:text-err hover:bg-white/[0.06]"
           title="Remove"
           onClick={remove}
         >

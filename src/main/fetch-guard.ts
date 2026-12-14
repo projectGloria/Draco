@@ -124,7 +124,7 @@ export async function fetchGuarded(
     const allowPrivateForHop =
       options.allowPrivate === false
         ? false
-        : hop === 0 || startedPrivate || url.origin === initialOrigin
+        : hop === 0 || startedPrivate
     let response: Response
     try {
       response = await fetch(url, {
@@ -178,7 +178,7 @@ export async function requestGuarded(
     const allowPrivateForHop =
       options.allowPrivate === false
         ? false
-        : hop === 0 || startedPrivate || url.origin === initialOrigin
+        : hop === 0 || startedPrivate
     let response: Awaited<ReturnType<typeof request>>
     try {
       response = await request(url, {

@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import type { Queue, QueueCompletionAction, QueueMode } from '@shared/types'
 import { useApp } from '../store/app'
 import { reportError, toast } from '../store/toasts'
@@ -248,7 +248,7 @@ export default function SchedulerDialog({ onClose, initialQueueId }: { onClose()
                 <button
                   key={mode.id}
                   onClick={() => patch({ mode: mode.id })}
-                  title={mode.hint}
+                  title={t(mode.hint)}
                   className={
                     'flex-1 px-3 py-2 rounded-lg border text-[12px] text-left transition-colors ' +
                     (draft.mode === mode.id
@@ -375,12 +375,10 @@ export default function SchedulerDialog({ onClose, initialQueueId }: { onClose()
                   className="field text-[12px]"
                   placeholder="C:\\Tools\\after-download.exe"
                 />
-                <textarea
-                  rows={2}
-                  value={draft.completionArgs.join('\n')}
-                  onChange={(event) => patch({ completionArgs: event.target.value.split(/\r?\n/).filter(Boolean) })}
-                  className="field text-[12px]"
-                  placeholder="One argument per line"
+                <CompletionArgsTextarea
+                  queueId={draft.id}
+                  values={draft.completionArgs}
+                  onCommit={(completionArgs) => patch({ completionArgs })}
                 />
               </div>
             )}
@@ -435,5 +433,48 @@ export default function SchedulerDialog({ onClose, initialQueueId }: { onClose()
         </div>
       </div>
     </Dialog>
+  )
+}
+
+function CompletionArgsTextarea({
+  queueId,
+  values,
+  onCommit
+}: {
+  queueId: string
+  values: string[]
+  onCommit(next: string[]): void
+}): React.ReactElement {
+  const joined = values.join('\n')
+  const [text, setText] = useState(joined)
+  const focusedRef = useRef(false)
+  const lastQueueId = useRef(queueId)
+
+  useEffect(() => {
+    if (lastQueueId.current !== queueId) {
+      lastQueueId.current = queueId
+      setText(joined)
+      return
+    }
+    if (!focusedRef.current) setText(joined)
+  }, [joined, queueId])
+
+  return (
+    <textarea
+      rows={2}
+      value={text}
+      onFocus={() => { focusedRef.current = true }}
+      onBlur={() => {
+        focusedRef.current = false
+        setText(text.split(/\r?\n/).filter(Boolean).join('\n'))
+      }}
+      onChange={(event) => {
+        const raw = event.target.value
+        setText(raw)
+        onCommit(raw.split(/\r?\n/).filter(Boolean))
+      }}
+      className="field text-[12px]"
+      placeholder="One argument per line"
+    />
   )
 }

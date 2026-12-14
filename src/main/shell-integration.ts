@@ -1,4 +1,5 @@
 import { spawn } from 'node:child_process'
+import { join } from 'node:path'
 import { app } from 'electron'
 import { logger } from './log.ts'
 
@@ -83,13 +84,15 @@ function openCommand(): string {
   return `${prefix} "%1"`
 }
 
+const REG_EXE = join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'reg.exe')
+
 /** One `reg add`. Empty `data` writes the value with no data, which is what
  * `URL Protocol` and an `OpenWithProgids` entry are. */
 async function regWrite(key: string, value: string, type: string, data: string): Promise<boolean> {
   const args = ['add', key, '/f', '/t', type]
   args.push(...(value ? ['/v', value] : ['/ve']))
   if (data) args.push('/d', data)
-  const { code } = await run('reg.exe', args)
+  const { code } = await run(REG_EXE, args)
   if (code !== 0) log.warn(`could not write ${key}${value ? `\\${value}` : ''}`)
   return code === 0
 }
@@ -97,7 +100,7 @@ async function regWrite(key: string, value: string, type: string, data: string):
 async function regQuery(key: string, value: string): Promise<string | null> {
   const args = ['query', key]
   args.push(...(value ? ['/v', value] : ['/ve']))
-  const { code, stdout } = await run('reg.exe', args)
+  const { code, stdout } = await run(REG_EXE, args)
   if (code !== 0) return null
   const match = /REG_[A-Z_]+\s+(.*)$/m.exec(stdout)
   const data = match ? match[1].trim() : null
@@ -179,14 +182,14 @@ export async function unregisterShellHandlers(): Promise<ShellHandlerStatus> {
   // Only if they are ours. Another client may have taken the type since, and
   // deleting its value would leave the type with no handler at all.
   if ((await regQuery(EXT_KEY, '')) === PROG_ID_FILE) {
-    await run('reg.exe', ['delete', EXT_KEY, '/ve', '/f'])
+    await run(REG_EXE, ['delete', EXT_KEY, '/ve', '/f'])
   }
   if (await ownsCommand(`${MAGNET_KEY}\\shell\\open\\command`)) {
-    await run('reg.exe', ['delete', MAGNET_KEY, '/f'])
+    await run(REG_EXE, ['delete', MAGNET_KEY, '/f'])
   }
 
-  await run('reg.exe', ['delete', REGISTERED_APPS_KEY, '/v', 'Draco', '/f'])
-  await run('reg.exe', ['delete', CAPABILITIES_KEY, '/f'])
+  await run(REG_EXE, ['delete', REGISTERED_APPS_KEY, '/v', 'Draco', '/f'])
+  await run(REG_EXE, ['delete', CAPABILITIES_KEY, '/f'])
 
   return shellHandlerStatus()
 }

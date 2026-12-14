@@ -1283,6 +1283,7 @@ export class DownloadManager {
       // trickle limiter. Leave it queued for its normal start instead.
       const queuedTasks = [...this.tasks.values()].filter((t) =>
         !t.queueId && t.kind !== 'dash' && t.status === 'queued' && !this.runners.has(t.id) &&
+        !this.removals.has(t.id) && !this.pauseCounts.has(t.id) &&
         !busyHosts.has(taskHost(t)))
       if (queuedTasks.length === 0) return
 
@@ -1377,6 +1378,7 @@ export class DownloadManager {
         if (this.runners.get(task.id) === runner) {
           log.info(`Cat mode ended for task ${task.id} (${task.filename})`)
           void this.pause([task.id]).then(() => {
+            if (this.disposed || this.removals.has(task.id) || this.tasks.get(task.id) !== task) return
             task.isCatMode = false
             task.startedAt = previousStartedAt
             // Put it back to queued if it wasn't manually paused during this time
@@ -1385,6 +1387,8 @@ export class DownloadManager {
               this.emitTasks()
               this.schedule()
             }
+          }).catch((err) => {
+            log.warn(`Cat mode pause failed for task ${task.id}: ${err instanceof Error ? err.message : String(err)}`)
           })
         }
       }, durationMs)

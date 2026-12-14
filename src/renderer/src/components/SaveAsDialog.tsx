@@ -185,6 +185,7 @@ export default function SaveAsDialog({
     }
 
     if (mediaMode) {
+      if (youtube && youtube.id === url) return
       setYoutube(null)
       setSelectedMediaIndices(new Set())
       window.api
@@ -208,17 +209,13 @@ export default function SaveAsDialog({
 
     window.api
       .probe(url, headers)
-      .then(async (result) => {
+      .then((result) => {
         if (cancelled) return
         if (isHtmlPage(result.mimeType)) {
-          setDetectedMedia(true)
+          // Flipping detectedMedia switches `mediaMode` to true, which runs
+          // the single `resolveMediaPage` effect branch above without a duplicate call.
           setProbe(null)
-          const media = await window.api.resolveMediaPage(url, headers)
-          if (cancelled) return
-          setYoutube(media)
-          setSelectedMediaIndices(defaultSelection(media.variants))
-          const first = media.variants[0] ?? null
-          setFilename((current) => (touched.current ? current : youtubeFilename(media.title, first)))
+          setDetectedMedia(true)
           return
         }
         setProbe(result)
@@ -233,12 +230,12 @@ export default function SaveAsDialog({
           try {
             const media = await window.api.resolveMediaPage(url, headers)
             if (cancelled) return
-            setDetectedMedia(true)
             setProbe(null)
             setYoutube(media)
             setSelectedMediaIndices(defaultSelection(media.variants))
             const first = media.variants[0] ?? null
             setFilename((current) => (touched.current ? current : youtubeFilename(media.title, first)))
+            setDetectedMedia(true)
             return
           } catch {}
         }

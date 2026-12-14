@@ -126,14 +126,18 @@ export async function runMediaDownload(options: CliOptions, status: Status, sign
     const args = mediaArguments(options)
     const urls = options.urls.map(url => validateUrl(url))
     const executable = await ensureYtDlp()
-    const ffmpeg = await ensureFfmpeg()
+    const ffmpeg = await ensureFfmpeg(undefined, controller.signal)
     if (controller.signal.aborted) return 130
     args.push('--ffmpeg-location', ffmpeg, ...electronNodeRuntimeArgs(), '--remote-components', 'ejs:github')
     const inspecting = options.listFormats || options.getUrl
     if (!inspecting) args.push('--no-simulate', ...MEDIA_PROGRESS_ARGS)
     args.push('--', ...urls)
     return await new Promise<number>((done, reject) => {
-      const child = spawn(executable, args, { windowsHide: true, env: electronNodeRuntimeEnv(), stdio: ['ignore', 'pipe', 'pipe'] })
+      const child = spawn(executable, args, {
+        windowsHide: true,
+        env: { ...electronNodeRuntimeEnv(), PYTHONIOENCODING: 'utf-8', PYTHONUNBUFFERED: '1' },
+        stdio: ['ignore', 'pipe', 'pipe']
+      })
       const stop = (): void => { status.set('Pausing your download…'); killTree(child) }
       controller.signal.addEventListener('abort', stop, { once: true })
       if (controller.signal.aborted) stop()

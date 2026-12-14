@@ -19,12 +19,23 @@ const siteWork = new Map<string, Promise<string | null>>()
 
 const thumbnails = new Map<string, string | null>()
 const thumbnailWork = new Map<string, Promise<string | null>>()
+const THUMBNAIL_CACHE_MAX = 250
+
+function setCapped(cache: Map<string, string | null>, key: string, value: string | null, max?: number): void {
+  if (cache.has(key)) cache.delete(key)
+  cache.set(key, value)
+  if (max && cache.size > max) {
+    const oldest = cache.keys().next().value
+    if (oldest !== undefined) cache.delete(oldest)
+  }
+}
 
 function useRemembered(
   key: string | null,
   cache: Map<string, string | null>,
   work: Map<string, Promise<string | null>>,
-  load: (key: string) => Promise<string | null>
+  load: (key: string) => Promise<string | null>,
+  maxEntries?: number
 ): string | null {
   const [icon, setIcon] = useState<string | null>(() => (key ? cache.get(key) ?? null : null))
 
@@ -36,6 +47,8 @@ function useRemembered(
 
     const known = cache.get(key)
     if (known !== undefined) {
+      // Touch LRU order when capped.
+      if (maxEntries) setCapped(cache, key, known, maxEntries)
       setIcon(known)
       return
     }
@@ -46,7 +59,7 @@ function useRemembered(
       pending = load(key)
         .catch(() => null)
         .then((value) => {
-          cache.set(key, value)
+          setCapped(cache, key, value, maxEntries)
           work.delete(key)
           return value
         })
@@ -60,7 +73,7 @@ function useRemembered(
     return () => {
       live = false
     }
-  }, [key, cache, work, load])
+  }, [key, cache, work, load, maxEntries])
 
   return icon
 }
@@ -87,7 +100,7 @@ const loadThumbnail = (url: string): Promise<string | null> => window.api.thumbn
  * pass would be four hundred fresh IPC calls for images main already holds.
  */
 export function useThumbnail(url: string | null | undefined): string | null {
-  return useRemembered(url || null, thumbnails, thumbnailWork, loadThumbnail)
+  return useRemembered(url || null, thumbnails, thumbnailWork, loadThumbnail, THUMBNAIL_CACHE_MAX)
 }
 
 /** The favicon of the site a download came from, keyed by origin. */

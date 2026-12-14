@@ -531,7 +531,7 @@ function safeSaveDialog(options: Electron.SaveDialogOptions, parent?: BrowserWin
   return win ? dialog.showSaveDialog(win, options) : dialog.showSaveDialog(options)
 }
 
-export function registerIpc(ctx: AppContext): void {
+export function registerIpc(ctx: AppContext): () => Promise<void> {
   const loopbackWatch = new LoopbackWatchServer(ctx.manager, () => getPaths().tempDir)
   const sitePreview = new SitePreviewServer()
 
@@ -868,7 +868,12 @@ export function registerIpc(ctx: AppContext): void {
         const projectId = groupId.slice('site:'.length)
         const project = ctx.siteProjects.list().find((candidate) => candidate.id === projectId)
         if (deleteFiles && project?.rootDir) {
-          await rm(project.rootDir, { recursive: true, force: true }).catch(() => {})
+          const shared = ctx.siteProjects.list().some(
+            (candidate) => candidate.id !== project.id && candidate.rootDir.toLowerCase() === project.rootDir.toLowerCase()
+          )
+          if (!shared) {
+            await rm(project.rootDir, { recursive: true, force: true }).catch(() => {})
+          }
         }
         if (project) {
           await ctx.siteProjects.remove(project.id).catch(() => {})
@@ -888,9 +893,7 @@ export function registerIpc(ctx: AppContext): void {
       throw new Error('Torrent filenames are fixed by their metadata and cannot be renamed')
     }
     if (filenameChanged && task.status !== 'done') {
-      throw new Error(task.status === 'downloading' || task.status === 'probing' || task.status === 'queued'
-        ? 'Pause the download before changing its filename'
-        : 'Resume or redownload this task before changing its filename')
+      throw new Error('Wait until the download finishes before changing its filename')
     }
     if (typeof patch.queueId === 'string' && !ctx.scheduler.list().some((queue) => queue.id === patch.queueId)) {
       throw new Error('That queue no longer exists')
@@ -1182,19 +1185,22 @@ export function registerIpc(ctx: AppContext): void {
     // placeholder. The engine resolves those itags after this window closes,
     // so an unavoidable player challenge never traps the user in a modal.
     const urls = resolveChosenUrls(candidate, opts)
-    // The rung behind the chosen itag, kept so a refresh can still find this
-    // quality if yt-dlp turns out not to list that itag at all.
     const chosenFormatId = opts.youtube?.videoFormatId
     const chosen = chosenFormatId
       ? candidate.variants.find((v) => v.youtube?.videoFormatId === chosenFormatId)
       : undefined
-    const selectedVariant = candidate.variants.find((variant) => variant.url === opts.variantUrl)
+    const selectedVariant = candidate.variants.find((variant) => variant.url === urls.url)
+    const allowedAudioTracks = !opts.youtube && opts.audioTracks && selectedVariant?.audioTracks
+      ? opts.audioTracks.filter((track) =>
+          selectedVariant.audioTracks!.some((candidateTrack) => candidateTrack.url === track.url)
+        )
+      : undefined
 
     const task = placeTask({
       url: urls.url,
       sourceUrl: candidate.pageUrl,
       audioUrl: urls.audioUrl,
-      audioTracks: opts.youtube ? undefined : opts.audioTracks,
+      audioTracks: allowedAudioTracks,
       youtube: opts.youtube
         ? {
             pageUrl: candidate.pageUrl,
@@ -1348,7 +1354,13 @@ export function registerIpc(ctx: AppContext): void {
    */
   handle('shell:openFiles', async (paths: string[]): Promise<number> => {
     const torrents = (Array.isArray(paths) ? paths : [])
-      .filter((path) => typeof path === 'string' && path.toLowerCase().endsWith('.torrent'))
+      .filter((path) =>
+        typeof path === 'string' &&
+        /^[A-Za-z]:[\\/]/.test(path) &&
+        !path.startsWith('\\\\') &&
+        !path.startsWith('//') &&
+        path.toLowerCase().endsWith('.torrent')
+      )
       // A dropped folder can be thousands of files; a drop is never worth that
       // many dialogs.
       .slice(0, 24)
@@ -1474,6 +1486,21 @@ export function registerIpc(ctx: AppContext): void {
   ipcMain.handle('window:closeSelf', (event) => {
     BrowserWindow.fromWebContents(event.sender)?.close()
   })
+
+  return async () => {
+    for (const [id, handle] of profileStreams) {
+      handle.stop()
+      profileStreams.delete(id)
+    }
+    for (const [groupId, controller] of playlistRuns) {
+      controller.abort()
+      playlistRuns.delete(groupId)
+    }
+    await Promise.allSettled([
+      loopbackWatch.close(),
+      sitePreview.close()
+    ])
+  }
 }
 
 /**
@@ -1896,7 +1923,25 @@ function resolveChosenUrls(
   }
 ): { url: string; audioUrl: string | null } {
   if (!opts.youtube) {
-    return { url: opts.variantUrl, audioUrl: opts.audioUrl ?? null }
+    // Only allow URLs that actually came from the captured media candidate so a
+    // renderer cannot redirect captured browser cookies/tokens to another host.
+    const matchedVariant = candidate.variants.find((variant) => variant.url === opts.variantUrl)
+    const url = matchedVariant
+      ? matchedVariant.url
+      : opts.variantUrl === candidate.mediaUrl
+        ? candidate.mediaUrl
+        : null
+    if (!url) throw new Error('Chosen media variant does not belong to this media entry')
+
+    let audioUrl: string | null = null
+    if (opts.audioUrl) {
+      const allowedAudio =
+        (matchedVariant?.audioUrl && matchedVariant.audioUrl === opts.audioUrl) ||
+        (matchedVariant?.audioTracks?.some((track) => track.url === opts.audioUrl) ?? false)
+      if (!allowedAudio) throw new Error('Chosen audio track does not belong to this media entry')
+      audioUrl = opts.audioUrl
+    }
+    return { url, audioUrl }
   }
 
   const youtube = opts.youtube

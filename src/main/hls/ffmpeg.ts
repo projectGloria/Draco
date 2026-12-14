@@ -71,13 +71,27 @@ let inFlight: Promise<string> | null = null
  * Concurrent callers share one download - two HLS tasks finishing at the same
  * moment must not race to write the same file.
  */
-export function ensureFfmpeg(onProgress?: (p: ProvisionProgress) => void): Promise<string> {
-  if (inFlight) return inFlight
+function systemTool(name: string): string {
+  return join(process.env.SystemRoot || 'C:\\Windows', 'System32', name)
+}
 
-  inFlight = provision(onProgress).finally(() => {
-    inFlight = null
+export function ensureFfmpeg(onProgress?: (p: ProvisionProgress) => void, signal?: AbortSignal): Promise<string> {
+  if (signal?.aborted) return Promise.reject(new Error('Cancelled'))
+  if (!inFlight) {
+    inFlight = provision(onProgress).finally(() => {
+      inFlight = null
+    })
+  }
+  const pending = inFlight
+  if (!signal) return pending
+  return new Promise<string>((resolve, reject) => {
+    const onAbort = (): void => reject(new Error('Cancelled'))
+    signal.addEventListener('abort', onAbort, { once: true })
+    pending.then(
+      (value) => { signal.removeEventListener('abort', onAbort); resolve(value) },
+      (err) => { signal.removeEventListener('abort', onAbort); reject(err) }
+    )
   })
-  return inFlight
 }
 
 async function provision(onProgress?: (p: ProvisionProgress) => void): Promise<string> {
@@ -203,7 +217,7 @@ async function install(
      * It costs unpacking the whole archive to a temp folder, which is thrown
      * away immediately afterwards.
      */
-    await run('tar', ['-xf', 'build.zip'], work, 10 * 60_000)
+    await run(systemTool('tar.exe'), ['-xf', 'build.zip'], work, 10 * 60_000)
 
     const found = await findFile(work, 'ffmpeg.exe')
     if (!found) throw new Error('The archive contained no ffmpeg.exe')
@@ -347,7 +361,7 @@ async function isUsable(path: string): Promise<boolean> {
  */
 async function findOnPath(name: string): Promise<string | null> {
   return new Promise((resolve) => {
-    const child = spawn('where.exe', [name], {
+    const child = spawn(systemTool('where.exe'), [name], {
       shell: false,
       windowsHide: true,
       stdio: ['ignore', 'pipe', 'ignore']

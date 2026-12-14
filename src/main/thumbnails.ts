@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto'
-import { mkdir, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
+import { mkdir, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { getPaths } from './bootstrap/paths.ts'
 import { validateUrl } from './engine/create.ts'
@@ -78,7 +78,9 @@ export async function thumbnailFor(rawUrl: string): Promise<string | null> {
   const result = await work
   thumbnailWork.delete(url)
 
-  thumbnails.set(url, result)
+  // Only cache resolved thumbnails so transient network/offline failures can
+  // recover on the next render without restarting the app.
+  if (result !== null) thumbnails.set(url, result)
 
   return result
 }
@@ -103,11 +105,28 @@ async function readCached(url: string): Promise<string | null> {
   }
 }
 
+let lastTrimAt = 0
+let trimPromise: Promise<void> | null = null
+const TRIM_INTERVAL_MS = 60_000
+
 async function writeCached(url: string, dataUrl: string): Promise<void> {
   const dir = join(getPaths().iconCache, 'thumbnails')
   await mkdir(dir, { recursive: true })
-  await writeFile(cachePath(url), JSON.stringify({ url, dataUrl }), 'utf8')
-  await trimCache(dir)
+  const target = cachePath(url)
+  const tmp = `${target}.${process.pid}.${Date.now()}.tmp`
+  try {
+    await writeFile(tmp, JSON.stringify({ url, dataUrl }), 'utf8')
+    await rename(tmp, target)
+  } catch (err) {
+    await rm(tmp, { force: true }).catch(() => {})
+    throw err
+  }
+  if (!trimPromise && Date.now() - lastTrimAt >= TRIM_INTERVAL_MS) {
+    trimPromise = trimCache(dir).finally(() => {
+      lastTrimAt = Date.now()
+      trimPromise = null
+    })
+  }
 }
 
 async function trimCache(dir: string): Promise<void> {
@@ -122,7 +141,9 @@ async function trimCache(dir: string): Promise<void> {
       }))
     )
     dated.sort((a, b) => a.at - b.at)
-    for (const entry of dated.slice(0, dated.length - THUMBNAIL_DISK_MAX)) {
+    // Trim a batch below the ceiling so we do not immediately hit capacity again.
+    const targetCount = Math.max(0, THUMBNAIL_DISK_MAX - 100)
+    for (const entry of dated.slice(0, Math.max(0, dated.length - targetCount))) {
       await rm(join(dir, entry.name), { force: true }).catch(() => {})
     }
   } catch {

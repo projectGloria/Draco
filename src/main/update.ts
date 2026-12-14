@@ -10,7 +10,8 @@ export async function checkForUpdates(feedUrl: string | null): Promise<UpdateInf
   const response = await fetchGuarded(feedUrl, {
     headers: { accept: 'application/json', 'user-agent': `Draco/${currentVersion}` },
     timeoutMs: 30_000,
-    requireHttps: true
+    requireHttps: true,
+    allowPrivate: false
   })
   if (!response.ok) throw new Error(`Update feed returned HTTP ${response.status}`)
   if (!response.url.startsWith('https://')) throw new Error('Update feed redirected to a non-HTTPS address')
